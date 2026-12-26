@@ -147,6 +147,7 @@ private:
     bool m_privacy{false};
     int nDisplayUnit;
     bool fShowAdvancedCJUI{false};
+    bool m_shows_automatic_target{false}; //!< whether the line of the mixing target shows one that the wallet has chosen
     //! coinJoinStatus() state, per page: as function-local statics it was
     //! shared by every page, so a second one (another wallet, a recreated
     //! window) skipped its first update and kept the advanced CoinJoin widgets
@@ -155,6 +156,11 @@ private:
     bool m_cj_widgets_last_visible{false};
     bool m_cj_widgets_last_show_advanced{false};
     int64_t m_cj_last_progress_time{0};
+    //! What mixing does now, in a line of its own on Abyss's card, and its help. Empty while it is off
+    QLabel* m_cj_state{nullptr};
+    std::pair<QString, QString> coinJoinState() const;
+    //! Waits for no lock of the wallet or of its CoinJoin client, so it runs each second whatever they do
+    Q_INVOKABLE void updateCoinJoinState();
     int cachedNumISLocks;
 
     TxViewDelegate *txdelegate;
@@ -218,7 +224,8 @@ private:
     qreal m_staking_dot_dpr{0};
     void updateStakingCard();
     //! The CoinJoin card is shown in Abyss only while it has something to say
-    //! (mixing, or mixed coins), or once this row's link has opened it.
+    //! (mixing, or CoinJoin coins, mixed or not), or once this row's link has
+    //! opened it, or when mixing has stopped by itself.
     QWidget* m_coinjoin_row{nullptr};
     //! Until coinJoinStatus() has looked, the card's visibility is not this
     //! page's to change: the classic themes leave it as the form and the
@@ -235,6 +242,10 @@ private:
     //! explains itself; Abyss keeps it behind the row's link.
     bool m_coinjoin_disabled{false};
     bool m_coinjoin_mixing{false};
+    //! Mixing stopped without the card's button: Abyss keeps the card, which
+    //! says why, until the button is used.
+    bool m_coinjoin_stopped{false};
+    bool m_coinjoin_goal{false}; //!< whether the line of the goal says something yet
     bool m_coinjoin_card_pinned{false};
     void updateCoinJoinCard();
     QProgressBar* m_net_progress{nullptr};
@@ -329,6 +340,7 @@ private Q_SLOTS:
     void toggleCoinJoin();
     void updateDisplayUnit();
     void updateCoinJoinProgress();
+    void maskAutomaticTarget();
     void updateAdvancedCJUI(bool fShowAdvancedCJUI);
     void handleTransactionClicked(const QModelIndex &index);
     void updateAlerts(const QString &warnings);

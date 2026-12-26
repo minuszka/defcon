@@ -446,6 +446,14 @@ jobs:
           ./ci/dash/build_src.sh
         shell: bash
 
+      - name: Upload build artifacts
+        if: needs.changes.outputs.code == 'true' && matrix.lane == 'runtime'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-artifacts-${{ matrix.build_target }}
+          path: |
+            /output
+
       - name: Configure option regressions
         if: needs.changes.outputs.code == 'true' && matrix.lane == 'build-options'
         run: |
@@ -723,14 +731,6 @@ jobs:
           path: ${{ runner.temp }}/functional-tests/
           if-no-files-found: warn
           retention-days: 3
-
-      - name: Upload build artifacts
-        if: needs.changes.outputs.code == 'true' && matrix.lane == 'runtime'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: build-artifacts-${{ matrix.build_target }}
-          path: |
-            /output
 
       - name: Report compiler cache statistics
         if: ${{ always() && needs.changes.outputs.code == 'true' }}

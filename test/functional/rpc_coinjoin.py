@@ -3,7 +3,9 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+import os
 import random
+import shutil
 from decimal import Decimal
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -19,6 +21,7 @@ from test_framework.script import (
 )
 from test_framework.util import (
     assert_equal,
+    assert_greater_than,
     assert_is_hex_string,
     assert_raises_rpc_error,
     force_finish_mnsync,
@@ -29,6 +32,7 @@ from test_framework.wallet_util import get_generate_key
 COINJOIN_ROUNDS_DEFAULT = 4
 COINJOIN_ROUNDS_MAX = 16
 COINJOIN_ROUNDS_MIN = 2
+COINJOIN_TARGET_DEFAULT = 1000
 COINJOIN_TARGET_MAX = 500_000_000  # src/coinjoin/options.h: MAX_MONEY / COIN
 COINJOIN_TARGET_MIN = 2
 
@@ -76,6 +80,9 @@ class CoinJoinTest(BitcoinTestFramework):
 
         self.test_dfcn_scale_coin(node)
 
+        if not self.options.descriptors:
+            self.test_failed_backup(node)
+
     def test_salt_presence(self, node):
         self.log.info('Salt should be automatically generated in new wallet')
         # Will raise exception if no salt generated
@@ -88,6 +95,7 @@ class CoinJoinTest(BitcoinTestFramework):
         cj_info = node.getcoinjoininfo()
         assert_equal(cj_info['enabled'], True)
         assert_equal(cj_info['running'], True)
+        assert_greater_than(cj_info['no_mix_since'], 0)
         # Repeated start should yield error
         assert_raises_rpc_error(-32603, 'Mixing has been started already.', node.coinjoin, 'start')
 
@@ -96,6 +104,7 @@ class CoinJoinTest(BitcoinTestFramework):
         cj_info = node.getcoinjoininfo()
         assert_equal(cj_info['enabled'], True)
         assert_equal(cj_info['running'], False)
+        assert 'no_mix_since' not in cj_info
         # Repeated stop should yield error
         assert_raises_rpc_error(-32603, 'No mix session to stop', node.coinjoin, 'stop')
 
@@ -114,15 +123,33 @@ class CoinJoinTest(BitcoinTestFramework):
         node.sethdseed(True)
         assert_equal(node.getcoinjoininfo()['running'], False)
 
+    def test_failed_backup(self, node):
+        self.log.info('A failed automatic backup of any wallet ends the mixing of legacy wallets, and getcoinjoininfo says so')
+        node.createwallet(wallet_name='w_other', descriptors=False)
+        w_other = node.get_wallet_rpc('w_other')
+        assert_equal(w_other.getcoinjoininfo()['warnings'], '')
+        backups = os.path.join(node.datadir, self.chain, 'backups')
+        shutil.rmtree(backups)
+        with open(backups, 'w', encoding='utf8') as file:
+            file.write('not a folder')
+        assert_raises_rpc_error(-4, 'is not a valid backup folder!', node.createwallet, 'w_broken')
+        assert_equal(w_other.getcoinjoininfo()['warnings'],
+                     'An automatic wallet backup failed, see debug.log for details. Legacy wallets start no new mix until the node is restarted.')
+
     def test_setcoinjoinamount(self, node):
         self.log.info('"setcoinjoinamount" should update mixing target')
         # Test normal and large values
         for value in [COINJOIN_TARGET_MIN, 50, 1200000, COINJOIN_TARGET_MAX]:
             node.setcoinjoinamount(value)
             assert_equal(node.getcoinjoininfo()['max_amount'], value)
+            assert_equal(node.getcoinjoininfo()['automatic_amount'], False)
         # Test values below minimum and above maximum
         for value in [COINJOIN_TARGET_MIN - 1, COINJOIN_TARGET_MAX + 1]:
             assert_raises_rpc_error(-8, "Invalid amount of DFCN as mixing goal amount", node.setcoinjoinamount, value)
+        # With 0 the wallet chooses the target by its balance: this one has none
+        node.setcoinjoinamount(0)
+        assert_equal(node.getcoinjoininfo()['max_amount'], COINJOIN_TARGET_DEFAULT)
+        assert_equal(node.getcoinjoininfo()['automatic_amount'], True)
 
     def test_setcoinjoinrounds(self, node):
         self.log.info('"setcoinjoinrounds" should update mixing rounds')

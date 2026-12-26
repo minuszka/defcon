@@ -7,6 +7,7 @@
 
 #include <coinjoin/util.h>
 #include <coinjoin/coinjoin.h>
+#include <interfaces/coinjoin.h>
 
 #include <protocol.h>
 #include <util/ranges.h>
@@ -191,6 +192,8 @@ private:
     CPendingDsaRequest pendingDsaRequest;
     std::atomic<CAmount> m_session_budget{0}; // the budget the session joined or started its queue with
 
+    std::atomic<bool> m_queue_ready{false}; // the masternode has said that its queue is complete
+
     // Test seams (wallet/test/coinjoin_tests.cpp): the ready step's selection and the whole ready step with a given
     // session budget, one dry PrepareDenominate over a range of round counts, the collateral maker and the creator.
     friend bool MakeCollateralAmountsForTest(CCoinJoinClientSession& session);
@@ -208,6 +211,7 @@ private:
     friend bool MakeCollateralAmountsOrdinaryForTest(CCoinJoinClientSession& session);
     friend bool StartNewDfcnScaleQueueForTest(CCoinJoinClientSession& session, const std::array<CAmount, 3>& work,
                                               CConnman& connman);
+    friend void SetSessionStateForTest(CCoinJoinClientManager& clientman, PoolState state, int session_id, const CDeterministicMNCPtr& masternode);
     friend uint256 CollateralTxHashForTest(const CCoinJoinClientSession& session);
     friend COutPoint CollateralCoinForTest(const CCoinJoinClientSession& session);
     // The end of a mix with the given input, signed or not, and another locked coin, the collateral's.
@@ -218,7 +222,7 @@ private:
 
     /// Coins of the large amounts that the target lacks, made in one transaction. If none are made, as none are missing or no
     /// address has enough for one, the small amounts get all of the target but what the large coins are.
-    bool CreateLargeCoins(CAmount target, CAmount& small_target, CAmount small_coins) EXCLUSIVE_LOCKS_REQUIRED(m_wallet->cs_wallet);
+    bool CreateLargeCoins(CAmount target, bool automatic, CAmount& small_target, CAmount small_coins) EXCLUSIVE_LOCKS_REQUIRED(m_wallet->cs_wallet);
 
     /// Create denominations. With fSpareStakes, of money that does not stake first, if one address has enough of it.
     bool CreateDenominated(CAmount nBalanceToDenominate, bool fSpareStakes = false);
@@ -229,8 +233,9 @@ private:
     bool MakeCollateralAmounts();
     bool MakeCollateralAmounts(const CompactTallyItem& tallyItem, bool fTryDenominated)
         EXCLUSIVE_LOCKS_REQUIRED(m_wallet->cs_wallet);
-    /// The DFCN-scale attempt's collateral maker (CJ4-B2b3): the first pass only, over the groups without an old denomination
-    bool MakeCollateralAmountsOrdinary();
+    /// The DFCN-scale attempt's collateral maker (CJ4-B2b3): the first pass only, over the groups without an old denomination;
+    /// spare_masternode_amounts leaves out those with a coin of a masternode collateral amount, too
+    bool MakeCollateralAmountsOrdinary(bool spare_masternode_amounts = false);
 
     bool CreateCollateralTransaction(CMutableTransaction& txCollateral, std::string& strReason)
         EXCLUSIVE_LOCKS_REQUIRED(m_wallet->cs_wallet);
@@ -243,16 +248,18 @@ private:
     /// the DFCN-scale attempt's with dfcn_work set, otherwise the old one's with nBalanceNeedsAnonymized
     std::optional<bool> ChooseAndPrepareAttempt(ChainstateManager& chainman, const CTxMemPool& mempool, bool fDryRun,
                                                 bool fDfcnOpen, const std::function<bool()>& toss,
-                                                CAmount& nBalanceNeedsAnonymized,
+                                                CAmount& nBalanceNeedsAnonymized, int& queue_bits,
                                                 std::optional<std::array<CAmount, 3>>& dfcn_work)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_coinjoin);
     /// Both attempts' collateral step, v23.0.0's: the collateral inputs, the session's cleanup, the wait for unconfirmed
     /// old denominations, the collateral transaction; its result when the attempt ends there, nullopt when it goes on
     std::optional<bool> PrepareAttempt(ChainstateManager& chainman, const CTxMemPool& mempool,
-                                       CAmount nBalanceDenominatedUnconf, bool fOrdinaryCollateralOnly)
+                                       CAmount nBalanceDenominatedUnconf, bool fOrdinaryCollateralOnly,
+                                       bool spare_masternode_amounts = false)
         EXCLUSIVE_LOCKS_REQUIRED(m_wallet->cs_wallet, cs_coinjoin);
 
-    bool JoinExistingQueue(CAmount nBalanceNeedsAnonymized, CConnman& connman);
+    /// queue_bits: as GetQueueItemAndTry's bits
+    bool JoinExistingQueue(CAmount nBalanceNeedsAnonymized, CConnman& connman, int queue_bits = 0);
     bool StartNewQueue(CAmount nBalanceNeedsAnonymized, CConnman& connman);
     /// The DFCN-scale attempt's queues: a queue of a bit it has work for, or a new one for such a bit; the bit's work is
     /// the session's budget
@@ -309,6 +316,10 @@ public:
     bool ProcessPendingDsaRequest(CConnman& connman);
 
     bool CheckTimeout();
+
+    /// Whether a masternode has accepted the session, and its queue still waits for others
+    bool WaitsForOthers() const { return nState == POOL_STATE_QUEUE && nSessionID != 0 && !m_queue_ready; }
+    void SetQueueReady() { m_queue_ready = true; }
 
     void GetJsonInfo(UniValue& obj) const;
 };
@@ -377,6 +388,10 @@ private:
     int m_tick{0};
     int m_do_auto_next_run{COINJOIN_AUTO_TIMEOUT_MIN};
 
+    std::atomic<interfaces::CoinJoin::Activity> m_attempt_end{interfaces::CoinJoin::Activity::SEARCHING};
+    std::atomic<bool> m_seen_locked{false}; // whether the wallet was locked when UpdateActivity last could look
+    friend void SetSessionStateForTest(CCoinJoinClientManager& clientman, PoolState state, int session_id, const CDeterministicMNCPtr& masternode);
+
     bool WaitForAnotherBlock() const;
 
     //! An input of a mix that succeeded, still locked: the wallet has not seen the transaction that spends it.
@@ -428,6 +443,13 @@ public:
     void StopMixing();
     bool IsMixing() const;
     void ResetPool() EXCLUSIVE_LOCKS_REQUIRED(!cs_deqsessions);
+
+    //! What the last attempt of a session found: SEARCHING if it had something to do.
+    void SetAttemptEnd(interfaces::CoinJoin::Activity end) { m_attempt_end = end; }
+    //! Tell the wallet what its mixing does now. What a session does at a masternode comes before what the last attempt found.
+    void UpdateActivity() EXCLUSIVE_LOCKS_REQUIRED(!cs_deqsessions);
+    //! The masternode says that its queue is complete, so none of the sessions there waits for others any more.
+    void QueueReady(const uint256& protx_hash) EXCLUSIVE_LOCKS_REQUIRED(!cs_deqsessions);
 
     bilingual_str GetStatuses() EXCLUSIVE_LOCKS_REQUIRED(!cs_deqsessions);
     std::string GetSessionDenoms() EXCLUSIVE_LOCKS_REQUIRED(!cs_deqsessions);

@@ -18,6 +18,7 @@
 #include <util/translation.h>
 #include <validation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/fees.h>
 #include <wallet/test/forwarding_chain.h>
 #include <wallet/wallet.h>
 
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -309,6 +311,29 @@ BOOST_AUTO_TEST_CASE(funding_adds_a_coin_chosen_by_coin_control)
     BOOST_CHECK_EQUAL(tx.vin.size(), 2U);
     BOOST_CHECK(inputs == (std::set<COutPoint>{given, chosen}));
     BOOST_CHECK_EQUAL(FeePaid(CTransaction(tx)), fee);
+}
+
+// The rate of a payment can be as high as all money that there can be, and so can the lowest rate of the wallet. The fee is worked out without a product
+// that does not fit, and is at most all money, so that it can be added to an amount. Where it is less, it is what it was.
+BOOST_FIXTURE_TEST_CASE(fee_at_the_highest_rate, WalletFeeSetup)
+{
+    CCoinControl coin_control;
+    coin_control.fOverrideFeeRate = true;
+    for (const CAmount rate : {CAmount{0}, CAmount{1}, CAmount{999}, CAmount{1000}, CAmount{523566}, COIN}) {
+        coin_control.m_feerate = wallet->m_min_fee = CFeeRate(rate);
+        for (const unsigned int size : {0U, 1U, 191U, 1000U, 100000U}) {
+            BOOST_CHECK_EQUAL(GetMinimumFee(*wallet, size, coin_control, nullptr), CFeeRate(rate).GetFee(size));
+            BOOST_CHECK_EQUAL(GetRequiredFee(*wallet, size), GetRequiredFeeRate(*wallet).GetFee(size));
+        }
+    }
+    coin_control.m_feerate = wallet->m_min_fee = CFeeRate(MAX_MONEY);
+    // 184486 bytes: at a rate a little lower than this one the product still fits, and is just under the largest number
+    for (const auto& [size, fee] : std::map<unsigned int, CAmount>{{191, MAX_MONEY / 1000 * 191}, {1000, MAX_MONEY}, {1001, MAX_MONEY}, {184486, MAX_MONEY}}) {
+        BOOST_CHECK_EQUAL(GetMinimumFee(*wallet, size, coin_control, nullptr), fee);
+        BOOST_CHECK_EQUAL(GetRequiredFee(*wallet, size), fee);
+    }
+    coin_control.m_feerate = CFeeRate(49994970007777152);
+    BOOST_CHECK_EQUAL(GetMinimumFee(*wallet, 184486, coin_control, nullptr), MAX_MONEY);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

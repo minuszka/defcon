@@ -5,18 +5,25 @@
 
 #include <wallet/fees.h>
 
+#include <policy/policy.h>
 #include <wallet/coincontrol.h>
 #include <wallet/wallet.h>
 
 
+//! At most all money that there can be: a rate can be as high as that, and a larger fee would overflow in the sums that are made with it.
+static CAmount LimitedFee(const CFeeRate& rate, unsigned int size)
+{
+    return std::min(MAX_MONEY, GetFeeNoOverflow(rate.GetFeePerK(), size).value_or(MAX_MONEY));
+}
+
 CAmount GetRequiredFee(const CWallet& wallet, unsigned int nTxBytes)
 {
-    return GetRequiredFeeRate(wallet).GetFee(nTxBytes);
+    return LimitedFee(GetRequiredFeeRate(wallet), nTxBytes);
 }
 
 CAmount GetMinimumFee(const CWallet& wallet, unsigned int nTxBytes, const CCoinControl& coin_control, FeeCalculation* feeCalc)
 {
-    return GetMinimumFeeRate(wallet, coin_control, feeCalc).GetFee(nTxBytes);
+    return LimitedFee(GetMinimumFeeRate(wallet, coin_control, feeCalc), nTxBytes);
 }
 
 CFeeRate GetRequiredFeeRate(const CWallet& wallet)
@@ -60,7 +67,7 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
             if (feeCalc) feeCalc->reason = FeeReason::FALLBACK;
 
             // directly return if fallback fee is disabled (feerate 0 == disabled)
-            if (wallet.m_fallback_fee.GetFee(1000) == 0) return feerate_needed;
+            if (wallet.m_fallback_fee.GetFeePerK() == 0) return feerate_needed;
         }
         // Obey mempool min fee when using smart fee estimation
         CFeeRate min_mempool_feerate = wallet.chain().mempoolMinFee();

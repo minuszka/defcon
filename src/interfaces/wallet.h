@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <psbt.h>
 #include <string>
 #include <tuple>
@@ -51,6 +52,7 @@ struct WalletTxOut;
 struct WalletTxStatus;
 namespace CoinJoin {
 class Loader;
+enum class Activity;
 }
 
 using WalletOrderForm = std::vector<std::pair<std::string, std::string>>;
@@ -95,6 +97,9 @@ public:
 
     //! Automatically backup up wallet. False without an error or a warning if something, as a rescan, uses its database now.
     virtual bool autoBackupWallet(const fs::path& wallet_path, bilingual_str& error_string, std::vector<bilingual_str>& warnings) = 0;
+
+    //! What mixing does, and since when the wallet has finished no mix. Nothing while mixing is off. Does not lock.
+    virtual std::optional<std::pair<CoinJoin::Activity, int64_t>> getMixingActivity() = 0;
 
     //! Get the number of keys since the last auto backup
     virtual int64_t getKeysLeftSinceAutoBackup() = 0;
@@ -162,6 +167,13 @@ public:
         CAmount& fee,
         bilingual_str& fail_reason) = 0;
 
+    //! If there are enough fully mixed coins for a payment, but they do not add up to its amount: the nearest amounts below and above
+    //! that they can pay, 0 where there is none. Otherwise both are 0. Not for picked coins. False if the wallet's lock is taken.
+    virtual bool tryGetNearestMixedAmounts(const CRecipient& recipient,
+        const CCoinControl& coin_control,
+        CAmount& below,
+        CAmount& above) = 0;
+
     //! Commit transaction.
     virtual void commitTransaction(CTransactionRef tx,
         WalletValueMap value_map,
@@ -228,9 +240,6 @@ public:
 
     //! Get anonymizable balance.
     virtual CAmount getAnonymizableBalance(bool fSkipDenominated, bool fSkipUnconfirmed) = 0;
-
-    //! Get denominated balance.
-    virtual CAmount getDenominatedBalance(bool unconfirmed) = 0;
 
     //! Get what the progress of mixing shows.
     virtual WalletMixingProgress getMixingProgress() = 0;
@@ -389,6 +398,9 @@ struct WalletBalances
     CAmount anonymized_balance = 0;
     //! CJ4: the fully mixed DFCN-scale coins, kept apart from anonymized_balance, which the mixing target's figures read.
     CAmount dfcn_scale_anonymized_balance = 0;
+    //! All CoinJoin coins, mixed or not, confirmed or not: those of the five small amounts, and the DFCN-scale ones.
+    CAmount denominated_balance = 0;
+    CAmount dfcn_scale_denominated_balance = 0;
     bool have_watch_only = false;
     CAmount watch_only_balance = 0;
     CAmount unconfirmed_watch_only_balance = 0;
@@ -397,7 +409,8 @@ struct WalletBalances
     bool balanceChanged(const WalletBalances& prev) const
     {
         return balance != prev.balance || unconfirmed_balance != prev.unconfirmed_balance ||  anonymized_balance != prev.anonymized_balance ||
-               dfcn_scale_anonymized_balance != prev.dfcn_scale_anonymized_balance ||
+               dfcn_scale_anonymized_balance != prev.dfcn_scale_anonymized_balance || denominated_balance != prev.denominated_balance ||
+               dfcn_scale_denominated_balance != prev.dfcn_scale_denominated_balance ||
                immature_balance != prev.immature_balance || watch_only_balance != prev.watch_only_balance ||
                unconfirmed_watch_only_balance != prev.unconfirmed_watch_only_balance ||
                immature_watch_only_balance != prev.immature_watch_only_balance;
@@ -417,6 +430,7 @@ struct WalletMixingProgress
     CAmount target = 0;       //!< how much the user wants to be mixed
     CAmount small_target = 0; //!< the part of it for small coins: where the wallet makes DFCN-scale coins, too, what those leave
     CAmount large_part = 0;   //!< what DFCN-scale coins that are mixed or that mixing takes are of the other part
+    bool automatic_target = false; //!< whether the wallet has chosen the target by its balance
 };
 
 // Wallet transaction information.
