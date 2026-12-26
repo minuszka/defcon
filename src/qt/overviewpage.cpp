@@ -24,7 +24,12 @@
 #include <interfaces/coinjoin.h>
 #include <interfaces/node.h>
 #include <pos/minter.h>
+#include <util/time.h>
+#include <util/translation.h>
 #include <wallet/wallet.h>
+
+#include <tuple>
+#include <utility>
 
 #include <QFrame>
 #include <QFontMetricsF>
@@ -443,6 +448,16 @@ OverviewPage::OverviewPage(QWidget* parent) :
     m_total_size_policy = ui->labelTotal->sizePolicy();
     m_total_minimum_height = ui->labelTotal->minimumHeight();
     m_coinjoin_form_spacing = ui->coinJoinFormLayout->horizontalSpacing();
+
+    m_cj_state = new QLabel(ui->frameCoinJoin);
+    m_cj_state->setObjectName("coinJoinState");
+    m_cj_state->setWordWrap(true);
+    m_cj_state->hide();
+    ui->VerticalLayout_PS1->insertWidget(ui->VerticalLayout_PS1->indexOf(ui->coinJoinFormLayout) + 1, m_cj_state);
+    // The page's own timer stops when CoinJoin is not available
+    auto* const state_timer{new QTimer(this)};
+    connect(state_timer, &QTimer::timeout, this, &OverviewPage::updateCoinJoinState);
+    state_timer->start(1000);
     for (QLabel* label : ui->frame->findChildren<QLabel*>()) label->installEventFilter(this);
     installEventFilter(this);
     ui->frameCoinJoin->installEventFilter(this);
@@ -524,6 +539,8 @@ void OverviewPage::handleTransactionClicked(const QModelIndex &index)
 void OverviewPage::setPrivacy(bool privacy)
 {
     m_privacy = privacy;
+    // At once: the progress of mixing, which also masks the line, is not read while the node is not synced.
+    if (m_privacy && m_shows_automatic_target) maskAutomaticTarget();
     updateSkyBadge();
     updateNextLevel();
     if (m_balances.balance != -1) {
@@ -621,6 +638,17 @@ void OverviewPage::updateThemePresentation()
         updateStakingCard();
         updateNextLevel();
         updateCoinJoinCard();
+        updateCoinJoinState();
+        // What Abyss shows of the card is of its own. A classic theme has these rows while mixing is on, some of them with the advanced
+        // interface only, and at once: they make the column wider. coinJoinStatus() goes on from there.
+        if (!modern && m_modern_presentation && m_coinjoin_known) {
+            const bool rows = m_coinjoin_mixing || m_coinjoin_disabled;
+            for (QLabel* label : {ui->labelAmountAndRoundsText, ui->labelAmountRounds}) label->setVisible(rows);
+            for (QWidget* widget : std::initializer_list<QWidget*>{ui->labelCompletitionText, ui->coinJoinProgress, ui->labelSubmittedDenomText, ui->labelSubmittedDenom}) {
+                widget->setVisible(rows && (fShowAdvancedCJUI || m_coinjoin_disabled));
+            }
+        }
+        m_cj_widgets_initial = true;
         updateColumnStretch();
     }
     ui->topLayout->setContentsMargins(11, 11, 11, 11);
@@ -1391,10 +1419,17 @@ void OverviewPage::updateCoinJoinCard()
         if (!m_coinjoin_row->isHidden()) m_coinjoin_row->hide();
         return;
     }
-    // Mixed coins are a reason to show the card; a balance never received is not.
-    const bool mixed = m_balances.balance != -1 && m_balances.anonymized_balance + m_balances.dfcn_scale_anonymized_balance > 0;
-    const bool card = m_coinjoin_disabled ? m_coinjoin_card_pinned :
-                      m_coinjoin_enabled && (m_coinjoin_mixing || mixed || m_coinjoin_card_pinned);
+    // CoinJoin coins are a reason to show the card, those too that are still to be mixed; a balance never received is not.
+    const bool coins = m_balances.balance != -1 && (m_balances.denominated_balance + m_balances.dfcn_scale_denominated_balance > 0 ||
+                                                    m_balances.anonymized_balance + m_balances.dfcn_scale_anonymized_balance > 0);
+    const bool open = m_coinjoin_card_pinned || (m_coinjoin_enabled && m_coinjoin_stopped);
+    const bool card = m_coinjoin_disabled ? open : m_coinjoin_enabled && (m_coinjoin_mixing || coins || open);
+    // The goal, also before the start. While mixing is on, how far it is, but not in discreet mode, where that would tell how much of the
+    // money is mixed; and what was submitted, in the advanced interface.
+    for (QLabel* label : {ui->labelAmountAndRoundsText, ui->labelAmountRounds}) label->setVisible(m_coinjoin_goal);
+    ui->labelCompletitionText->setVisible(m_coinjoin_mixing && !m_privacy);
+    ui->coinJoinProgress->setVisible(m_coinjoin_mixing && !m_privacy);
+    for (QLabel* label : {ui->labelSubmittedDenomText, ui->labelSubmittedDenom}) label->setVisible(m_coinjoin_mixing && fShowAdvancedCJUI);
     if (ui->frameCoinJoin->isHidden() == card) ui->frameCoinJoin->setVisible(card);
     const bool row = (m_coinjoin_disabled || m_coinjoin_enabled) && !card;
     if (m_coinjoin_row->isHidden() == row) m_coinjoin_row->setVisible(row);
@@ -1804,6 +1839,7 @@ void OverviewPage::setWalletModel(WalletModel *model)
         connect(model->getOptionsModel(), &OptionsModel::coinJoinAmountChanged, this, &OverviewPage::updateCoinJoinProgress);
         connect(model->getOptionsModel(), &OptionsModel::AdvancedCJUIChanged, this, &OverviewPage::updateAdvancedCJUI);
         connect(model->getOptionsModel(), &OptionsModel::coinJoinEnabledChanged, this, [=]() {
+            updateCoinJoinProgress(); // an automatic target is only known while CoinJoin is on
             coinJoinStatus(true);
         });
 
@@ -1849,10 +1885,20 @@ void OverviewPage::showOutOfSyncWarning(bool fShow)
     updateEmptyState();
 }
 
+void OverviewPage::maskAutomaticTarget()
+{
+    ui->labelAmountRounds->setText("#### " + BitcoinUnits::name(nDisplayUnit) + " / " + tr("%n Rounds", "", 0));
+    ui->labelAmountRounds->setToolTip("");
+}
+
 void OverviewPage::updateCoinJoinProgress()
 {
-    if (!walletModel || !clientModel || clientModel->node().shutdownRequested() || !clientModel->masternodeSync().isBlockchainSynced()) return;
+    if (!walletModel || !clientModel || clientModel->node().shutdownRequested()) return;
 
+    // Until the chain is in, Abyss's line has what the settings say, and the rest stays as it is.
+    const bool modern{GUIUtil::isModernTheme()};
+    const bool synced{clientModel->masternodeSync().isBlockchainSynced()};
+    if (!synced && !modern) return;
     QString strAmountAndRounds;
     const interfaces::WalletMixingProgress mixing = walletModel->wallet().getMixingProgress();
     // What the coins of 100.001, 1000.01 and 10000.1 are of the target, where the wallet makes those, too, but not those that the user locked.
@@ -1860,21 +1906,25 @@ void OverviewPage::updateCoinJoinProgress()
     QString strCoinJoinAmount = BitcoinUnits::formatHtmlWithUnit(nDisplayUnit, mixing.target, false, BitcoinUnits::SeparatorStyle::ALWAYS);
 
     CAmount nMaxToAnonymize{0};
-    if (m_balances.balance != 0) {
+    if (synced && m_balances.balance != 0) {
         nMaxToAnonymize = walletModel->wallet().getAnonymizableBalance(false, false) + m_balances.anonymized_balance;
         // If it's more than what the target has for small coins, limit to that.
         nMaxToAnonymize = std::min<CAmount>(nMaxToAnonymize, mixing.small_target);
     }
 
     // The line follows the target.
-    if (nMaxToAnonymize + nLargePart == 0) {
-        // just show info from settings
-        strCoinJoinAmount = strCoinJoinAmount.remove(strCoinJoinAmount.indexOf("."), BitcoinUnits::decimals(nDisplayUnit) + 1);
-        strAmountAndRounds = strCoinJoinAmount + " / " + tr("%n Rounds", "", clientModel->coinJoinOptions().getRounds());
-        ui->labelAmountRounds->setToolTip(tr("No inputs detected"));
-    } else if (m_privacy) {
+    if (m_privacy && (modern || nMaxToAnonymize + nLargePart != 0)) {
         strAmountAndRounds = "#### " + BitcoinUnits::name(nDisplayUnit) + " / " + tr("%n Rounds", "", 0);
         ui->labelAmountRounds->setToolTip("");
+    } else if (!synced || nMaxToAnonymize + nLargePart == 0) {
+        // just show info from settings
+        if (mixing.automatic_target && mixing.target == 0) {
+            strCoinJoinAmount = tr("Automatic"); // CoinJoin is off, and the wallet has chosen none
+        } else {
+            strCoinJoinAmount = strCoinJoinAmount.remove(strCoinJoinAmount.indexOf("."), BitcoinUnits::decimals(nDisplayUnit) + 1);
+        }
+        strAmountAndRounds = strCoinJoinAmount + " / " + tr("%n Rounds", "", clientModel->coinJoinOptions().getRounds());
+        ui->labelAmountRounds->setToolTip(synced ? tr("No inputs detected") : QString());
     } else if (nMaxToAnonymize + nLargePart >= mixing.target) {
         ui->labelAmountRounds->setToolTip(tr("Found enough compatible inputs to mix %1")
                                           .arg(strCoinJoinAmount));
@@ -1893,8 +1943,17 @@ void OverviewPage::updateCoinJoinProgress()
                 " / " + tr("%n Rounds", "", clientModel->coinJoinOptions().getRounds()) + "</span>";
     }
     ui->labelAmountRounds->setText(strAmountAndRounds);
+    // An automatic target tells how much the wallet has, about.
+    m_shows_automatic_target = mixing.automatic_target;
+    if (m_privacy && m_shows_automatic_target) maskAutomaticTarget();
+    m_coinjoin_goal = true;
+    if (modern) {
+        for (QLabel* label : {ui->labelAmountAndRoundsText, ui->labelAmountRounds}) label->show();
+    }
 
-    if (!fShowAdvancedCJUI) return;
+    // Without the advanced interface the progress has no help, and is worked out only while it is shown.
+    if (!fShowAdvancedCJUI) ui->coinJoinProgress->setToolTip("");
+    if (!synced || (!fShowAdvancedCJUI && (!modern || !m_coinjoin_mixing || m_privacy))) return;
 
     // The coins of 100.001, 1000.01 and 10000.1 are mixed whatever the target is: all of them count, beside what the
     // target asks for in small coins.
@@ -1918,7 +1977,7 @@ void OverviewPage::updateCoinJoinProgress()
     const auto part = [&](CAmount small, CAmount dfcn_scale) {
         return (float)(std::min(small, nMaxToAnonymize) + dfcn_scale) / nAll * 100;
     };
-    const CAmount nDenominated{nMaxToAnonymize == 0 ? 0 : walletModel->wallet().getDenominatedBalance(false) + walletModel->wallet().getDenominatedBalance(true)};
+    const CAmount nDenominated{nMaxToAnonymize == 0 ? 0 : m_balances.denominated_balance};
     denomPart = part(nDenominated, mixing.dfcn_scale_balance);
     anonNormPart = part(mixing.normalized_balance, mixing.dfcn_scale_normalized_balance);
     anonFullPart = part(m_balances.anonymized_balance, mixing.dfcn_scale_anonymized_balance);
@@ -1947,15 +2006,64 @@ void OverviewPage::updateCoinJoinProgress()
                           tr("Denominated inputs have %5 of %n rounds on average", "", clientModel->coinJoinOptions().getRounds()))
             .arg(progress).arg(denomPart).arg(anonNormPart).arg(anonFullPart)
             .arg(mixing.average_rounds, 0, 'f', 1);
-    ui->coinJoinProgress->setToolTip(strToolPip);
+    if (fShowAdvancedCJUI) ui->coinJoinProgress->setToolTip(strToolPip);
 }
 
 void OverviewPage::updateAdvancedCJUI(bool fShowAdvancedCJUI)
 {
     if (!walletModel || !clientModel) return;
 
+    const bool changed{this->fShowAdvancedCJUI != fShowAdvancedCJUI};
     this->fShowAdvancedCJUI = fShowAdvancedCJUI;
     coinJoinStatus(true);
+    if (changed && GUIUtil::isModernTheme()) updateCoinJoinProgress(); // the help of the progress belongs to the advanced interface
+}
+
+std::pair<QString, QString> OverviewPage::coinJoinState() const
+{
+    using interfaces::CoinJoin::Activity;
+    const auto mixing{walletModel->wallet().getMixingActivity()};
+    // No wallet gets a backup now, and this page stops the mixing of its own: one has failed, which lasts until the next start, or a wallet was
+    // locked when its backup was made. The number is read once.
+    const int backups{nWalletBackups};
+    const std::pair<QString, QString> backups_off{backups == -1 ? std::make_pair(tr("ERROR! Failed to create automatic backup"), tr("see debug.log for details."))
+                                                                : std::make_pair(tr("Automatic wallet backups are off"), tr("A wallet was locked when its backup was made."))};
+    if (!mixing) return backups < 0 ? backups_off : std::pair<QString, QString>{};
+    const auto [activity, no_mix_since] = *mixing;
+    if (!clientModel->masternodeSync().isBlockchainSynced()) return {tr("Waiting for sync"), ""};
+    // in the client's own words
+    const QString in_progress{QString::fromStdString(_("Mixing in progress…").translated)};
+    const QString help{tr("A mix needs several participants at the same time, so it can take a while.")};
+    const int64_t without_mix{GetTime() - no_mix_since};
+    switch (activity) {
+    case Activity::LOCKED: return {tr("Paused: wallet locked"), ""};
+    case Activity::NONE: return {};
+    case Activity::NO_BACKUP:
+        if (backups < 0) return backups_off;
+        if (without_mix < 5 * 60) return {}; // the wallet can have its backup by now
+        break;
+    case Activity::MIXING: return {in_progress, ""};
+    case Activity::TARGET_REACHED: return {tr("Nothing to mix now"), ""};
+    case Activity::NO_FUNDS: return {QString::fromStdString(_("Not enough funds to mix.").translated), ""};
+    case Activity::WAITING:
+    case Activity::SEARCHING: break;
+    } // no default case, so the compiler can warn about missing cases
+    // A few minutes without one are no news.
+    if (without_mix >= 5 * 60) return {tr("No mix for %1").arg(GUIUtil::formatNiceTimeOffset(without_mix)), help};
+    return {activity == Activity::WAITING ? tr("Waiting for other participants") : in_progress, help};
+}
+
+void OverviewPage::updateCoinJoinState()
+{
+    if (m_cj_state == nullptr) return;
+    QString state, help;
+    if (GUIUtil::isModernTheme() && walletModel != nullptr && clientModel != nullptr && !clientModel->node().shutdownRequested() &&
+        !clientModel->node().isMasternode() && clientModel->coinJoinOptions().isEnabled()) {
+        std::tie(state, help) = coinJoinState();
+    }
+    if (m_cj_state->text() != state) m_cj_state->setText(state);
+    m_cj_state->setToolTip(help);
+    if (m_cj_state->isHidden() != state.isEmpty()) m_cj_state->setVisible(!state.isEmpty());
 }
 
 void OverviewPage::coinJoinStatus(bool fForce)
@@ -1974,6 +2082,8 @@ void OverviewPage::coinJoinStatus(bool fForce)
         // the row's link, the classic themes leave it as it stands.
         m_coinjoin_known = true;
         m_coinjoin_disabled = true;
+        m_coinjoin_enabled = clientModel->coinJoinOptions().isEnabled();
+        if (m_coinjoin_mixing) m_coinjoin_stopped = true;
         m_coinjoin_mixing = false;
         updateCoinJoinCard();
         return;
@@ -1986,8 +2096,10 @@ void OverviewPage::coinJoinStatus(bool fForce)
     m_coinjoin_disabled = false;
     m_coinjoin_enabled = fIsEnabled;
     m_coinjoin_classic_card = fIsEnabled;
+    const bool was_mixing{m_coinjoin_mixing};
     m_coinjoin_mixing = false;
     if (fIsEnabled) walletModel->withCoinJoin([&](auto& client) { m_coinjoin_mixing = client.isMixing(); });
+    if (fIsEnabled && was_mixing && !m_coinjoin_mixing) m_coinjoin_stopped = true; // the card's button would have said so
     updateCoinJoinCard();
     if (!fIsEnabled) {
         SetupTransactionList(NUM_ITEMS_DISABLED);
@@ -2014,6 +2126,7 @@ void OverviewPage::coinJoinStatus(bool fForce)
     };
 
     auto setWidgetsVisible = [&](bool fVisible) {
+        if (GUIUtil::isModernTheme()) return; // see updateCoinJoinCard
         // Only update the widget's visibility if something changed since the last call of setWidgetsVisible
         if (m_cj_widgets_last_show_advanced == fShowAdvancedCJUI && m_cj_widgets_last_visible == fVisible) {
             if (m_cj_widgets_initial) {
@@ -2052,7 +2165,7 @@ void OverviewPage::coinJoinStatus(bool fForce)
 
     QString strCoinJoinName = QString::fromStdString(gCoinJoinName);
     bool notMixing{false};
-    bool refreshProgress{false};
+    bool refreshProgress{GUIUtil::isModernTheme() && m_coinjoin_mixing && !was_mixing};
     walletModel->withCoinJoin([&](auto& client) {
         notMixing = !client.isMixing();
         if (notMixing && nBestHeight != client.getCachedBlocks()) {
@@ -2191,12 +2304,14 @@ void OverviewPage::toggleCoinJoin(){
 
     }
 
+    m_coinjoin_stopped = false;
     walletModel->withCoinJoin([&](auto& client) {
         client.resetCachedBlocks();
         if (client.isMixing()) {
             ui->toggleCoinJoin->setText(tr("Start %1").arg(strCoinJoinName));
             client.resetPool();
             client.stopMixing();
+            m_coinjoin_mixing = false; // not by itself
         } else {
             ui->toggleCoinJoin->setText(tr("Stop %1").arg(strCoinJoinName));
             client.startMixing();

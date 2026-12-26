@@ -10,6 +10,7 @@
 #include <qt/sendcoinsdialog.h>
 #include <qt/forms/ui_sendcoinsdialog.h>
 
+#include <qt/abyssunits.h>
 #include <qt/addresstablemodel.h>
 #include <qt/bitcoinunits.h>
 #include <qt/clientmodel.h>
@@ -30,9 +31,12 @@
 #include <wallet/wallet.h>
 #include <chrono>
 
+#include <algorithm>
 #include <array>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 
 #include <QFile>
 #include <QFontMetrics>
@@ -45,6 +49,7 @@
 #include <QSettings>
 #include <QStyle>
 #include <QTextDocument>
+#include <QTimer>
 
 #define SEND_CONFIRM_DELAY   3
 
@@ -223,6 +228,12 @@ SendCoinsDialog::SendCoinsDialog(bool _fCoinJoin, QWidget* parent) :
     }
 
     m_coin_control->UseCoinJoin(_fCoinJoin);
+    if (_fCoinJoin) {
+        m_mixed_amount_timer = new QTimer(this);
+        m_mixed_amount_timer->setSingleShot(true);
+        m_mixed_amount_timer->setInterval(400);
+        connect(m_mixed_amount_timer, &QTimer::timeout, this, &SendCoinsDialog::updateMixedAmountHint);
+    }
 
     GUIUtil::ExceptionSafeConnect(ui->sendButton, &QPushButton::clicked, this, &SendCoinsDialog::sendButtonClicked);
     m_presentation_ready = true;
@@ -382,6 +393,48 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
     return send(recipients, question_string, informative_text, detailed_text);
 }
 
+std::unique_ptr<WalletModelTransaction> SendCoinsDialog::prepareMixedWithChange(const QList<SendCoinsRecipient>& recipients)
+{
+    if (m_coin_control->HasSelected() || model->wallet().privateKeysDisabled()) return nullptr;
+
+    std::set<std::pair<CAmount, COutPoint>> coins; // the fully mixed ones that are not locked
+    for (const auto& address : model->wallet().listCoins()) {
+        for (const auto& [outpoint, out] : address.second) {
+            if (!model->wallet().isLockedCoin(outpoint) && model->isFullyMixed(outpoint)) coins.emplace(out.txout.nValue, outpoint);
+        }
+    }
+
+    // An ordinary payment of these coins only, as if the user had picked them. Its change goes to a change address of the wallet,
+    // as the question says: one that the user keeps for the change of ordinary payments would be tied to the mixed coins.
+    CCoinControl coin_control{*m_coin_control};
+    coin_control.UseCoinJoin(false);
+    coin_control.destChange = CNoDestination();
+    CAmount missing{model->wallet().getDefaultMaxTxFee()};
+    for (const SendCoinsRecipient& recipient : recipients) missing += recipient.amount;
+    while (missing > 0) {
+        if (coins.empty()) return nullptr;
+        // The smallest coin that is enough, else the largest one: so they are as few as possible
+        auto coin = coins.lower_bound({missing, COutPoint{}});
+        if (coin == coins.end()) --coin;
+        coin_control.Select(coin->second);
+        missing -= coin->first;
+        coins.erase(coin);
+    }
+
+    auto payment = std::make_unique<WalletModelTransaction>(recipients);
+    QString reason; // not shown: the one that counts is why the payment without change could not be made
+    if (model->prepareTransaction(*payment, coin_control, &reason).status != WalletModel::OK) return nullptr;
+    // What the question says has to be true of this payment. The coins are fully mixed as the wallet counts them now, and there is a change that the
+    // wallet can spend. There is none if the fee took it, and the wallet may not know one at an address that it made for a descriptor of public keys.
+    const CTransactionRef& tx = payment->getWtx();
+    if (model->wallet().countFullyMixed(tx->vin) != static_cast<int>(tx->vin.size())) return nullptr;
+    std::set<CScript> paid;
+    for (const SendCoinsRecipient& recipient : recipients) paid.insert(GetScriptForDestination(DecodeDestination(recipient.address.toStdString())));
+    const auto change = std::find_if(tx->vout.begin(), tx->vout.end(), [&](const CTxOut& out) { return !paid.count(out.scriptPubKey); });
+    if (change == tx->vout.end() || !(model->wallet().txoutIsMine(*change) & ISMINE_SPENDABLE)) return nullptr;
+    return payment;
+}
+
 bool SendCoinsDialog::send(const QList<SendCoinsRecipient>& recipients, QString& question_string, QString& informative_text, QString& detailed_text)
 {
     // prepare transaction for getting txFee earlier
@@ -393,7 +446,20 @@ bool SendCoinsDialog::send(const QList<SendCoinsRecipient>& recipients, QString&
     CCoinControl other_coins{*m_coin_control}; // without the amounts that CoinJoin makes, so without mixed coins
     other_coins.nCoinType = CoinType::ONLY_NONDENOMINATED;
 
-    prepareStatus = model->prepareTransaction(*m_current_transaction, m_not_from_mixed ? other_coins : *m_coin_control);
+    // Mixed coins are spent without change. If they cannot make the payment so, the question is whether to make it with
+    // change, and it says why. Only without that question the reason is a message.
+    QString reason;
+    prepareStatus = model->prepareTransaction(*m_current_transaction, m_not_from_mixed ? other_coins : *m_coin_control, m_coin_control->IsUsingCoinJoin() ? &reason : nullptr);
+    m_mixed_with_change = false;
+    if (!reason.isEmpty()) {
+        if (auto payment = prepareMixedWithChange(recipients)) {
+            m_current_transaction = std::move(payment);
+            m_mixed_with_change = true;
+            prepareStatus = WalletModel::OK;
+        } else {
+            Q_EMIT message(tr("Send Coins"), reason, CClientUIInterface::MSG_ERROR);
+        }
+    }
 
     // process prepareStatus and on error generate message shown to user
     processSendCoinsReturn(prepareStatus,
@@ -465,6 +531,15 @@ bool SendCoinsDialog::send(const QList<SendCoinsRecipient>& recipients, QString&
 
     if(m_coin_control->IsUsingCoinJoin()) {
         question_string.append(tr("using") + " <b>" + tr("%1 funds only").arg(strCoinJoinName) + "</b>");
+        if (m_mixed_with_change) {
+            const CTransactionRef& tx = m_current_transaction->getWtx();
+            const CAmount change{tx->GetValueOut() - m_current_transaction->getTotalTransactionAmount()};
+            question_string.append("<br /><br />" + tr("The wallet could not prepare this payment without change: %1").arg(GUIUtil::HtmlEscape(reason)) + "<br />");
+            question_string.append("<span style='" + GUIUtil::getThemedStyleQString(GUIUtil::ThemedStyle::TS_WARNING) + "'>");
+            question_string.append(tr("If you send the amount you entered now, %n mixed coin(s) are spent with change: %1 comes back to a change address of this wallet as unmixed money, and whoever you pay can see it.", "", tx->vin.size())
+                .arg(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), change)));
+            question_string.append("</span>");
+        }
     } else {
         question_string.append(tr("using") + " <b>" + (m_not_from_mixed ? tr("coins that are not mixed") : tr("any available funds")) + "</b>");
         // Mixed coins are among them, which the user may want to keep for payments of their own.
@@ -500,7 +575,7 @@ bool SendCoinsDialog::send(const QList<SendCoinsRecipient>& recipients, QString&
             .arg(GUIUtil::getThemedStyleQString(GUIUtil::ThemedStyle::TS_ERROR))
             .arg(BitcoinUnits::formatHtmlWithUnit(model->getOptionsModel()->getDisplayUnit(), txFee)));
 
-        if (m_coin_control->IsUsingCoinJoin()) {
+        if (m_coin_control->IsUsingCoinJoin() && !m_mixed_with_change) {
             question_string.append(QString("<br /><span style='font-size:10pt; font-weight:normal;'>%1</span>")
                 .arg(tr("(%1 transactions have higher fees usually due to no change output being allowed)").arg(strCoinJoinName)));
         }
@@ -634,7 +709,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
         }
     } else {
         // now send the prepared transaction
-        WalletModel::SendCoinsReturn sendStatus = model->sendCoins(*m_current_transaction, m_coin_control->IsUsingCoinJoin());
+        WalletModel::SendCoinsReturn sendStatus = model->sendCoins(*m_current_transaction, m_coin_control->IsUsingCoinJoin() && !m_mixed_with_change);
         // process sendStatus and on error generate message shown to user
         processSendCoinsReturn(sendStatus);
 
@@ -1084,6 +1159,7 @@ void SendCoinsDialog::showEvent(QShowEvent* event)
     // A hidden page does not follow the room; it catches up when shown.
     watchPageArea();
     updateBody();
+    if (m_mixed_amount_timer) m_mixed_amount_timer->start();
     // A recipient added while the page was hidden (a payment request taken on
     // another page) is brought into the page's view now that it has its room.
     if (QWidget* target = m_show_target.data()) {
@@ -1184,7 +1260,11 @@ void SendCoinsDialog::applyScrollAreaMinimum()
     if (QLayout* held = ui->scrollAreaWidgetContents->layout()) {
         held->invalidate();
     }
-    const QSize wanted = ui->scrollAreaWidgetContents->minimumSizeHint().expandedTo(m_inherited_scroll_minimum);
+    QSize wanted = ui->scrollAreaWidgetContents->minimumSizeHint().expandedTo(m_inherited_scroll_minimum);
+    // The line under an amount can wrap, and the size hint counts one row of it.
+    if (QLayout* held = ui->scrollAreaWidgetContents->layout(); held && held->hasHeightForWidth()) {
+        wanted.setHeight(std::max(wanted.height(), held->totalHeightForWidth(ui->scrollArea->viewport()->width())));
+    }
     // The right-hand actions stay visible while recipients scroll vertically.
     if (ui->scrollArea->minimumSize() != wanted) {
         ui->scrollArea->setMinimumSize(wanted);
@@ -1390,7 +1470,45 @@ void SendCoinsDialog::setBalance(const interfaces::WalletBalances& balances)
 
         ui->labelBalance->setText(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), balance));
         updatePaymentSummary();
+        if (m_mixed_amount_timer) m_mixed_amount_timer->start();
     }
+}
+
+void SendCoinsDialog::updateMixedAmountHint()
+{
+    // At shutdown the client model is unset, and the wallet model is deleted, before a timer that was already running ends.
+    // A hidden page catches up when it is shown.
+    if (!clientModel || !model || !model->getOptionsModel() || !isVisible()) return;
+
+    QList<SendCoinsEntry*> entries;
+    for (int i = 0; i < ui->entries->count(); ++i) {
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
+        if (entry && !entry->isHidden()) entries << entry;
+    }
+    // The amounts are those of a payment to one recipient, as in the wallet's message. Picked coins have their own figures above.
+    QString hint;
+    if (entries.size() == 1 && entries.at(0)->amount() > 0 && !m_coin_control->HasSelected()) {
+        const SendCoinsRecipient payment = entries.at(0)->getValue();
+        CTxDestination destination{DecodeDestination(payment.address.toStdString())};
+        if (!IsValidDestination(destination)) destination = PKHash{}; // none was entered yet
+        CAmount below{0}, above{0};
+        if (!model->wallet().tryGetNearestMixedAmounts({GetScriptForDestination(destination), payment.amount, payment.fSubtractFeeFromAmount}, *m_coin_control, below, above)) {
+            m_mixed_amount_timer->start();
+            return;
+        }
+        const auto unit = model->getOptionsModel()->getDisplayUnit();
+        QStringList links;
+        for (const CAmount amount : {below, above}) {
+            if (amount == 0) continue;
+            links << QString("<span style='white-space: nowrap;'><a style=\"%1\" href=\"%2\">%3</a></span>").arg(GUIUtil::getThemedStyleQString(GUIUtil::ThemedStyle::TS_COMMAND))
+                .arg(amount).arg(GUIUtil::isModernTheme() ? AbyssUnits::format(unit, amount) : BitcoinUnits::formatWithUnit(unit, amount));
+        }
+        if (!links.isEmpty()) hint = tr("Your mixed coins cannot pay this amount without change. They can pay %1.").arg(links.join(" " + tr("or") + " "));
+    }
+    for (SendCoinsEntry* entry : entries) entry->setAmountHint(hint);
+    // The recipient can be higher or lower now.
+    ui->entries->invalidate();
+    applyScrollAreaMinimum();
 }
 
 void SendCoinsDialog::updateDisplayUnit()
@@ -1745,6 +1863,7 @@ void SendCoinsDialog::updateCoinControlLabels(bool keep_selection)
         CoinControlDialog::payAmounts = shared_amounts;
         CoinControlDialog::fSubtractFeeFromAmount = shared_subtract;
     }
+    if (m_mixed_amount_timer) m_mixed_amount_timer->start();
 }
 
 // Coin Control: the pay amounts the Inputs dialog counts with

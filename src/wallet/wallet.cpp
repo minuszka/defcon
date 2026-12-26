@@ -2074,7 +2074,10 @@ void CWallet::NewKeyPoolCallback()
 
 void CWallet::KeepDestinationCallback(bool erased)
 {
-    if (erased) --nKeysLeftSinceAutoBackup;
+    // Not below 0: more keys can leave the pool than are left of the last backup. In one step, so that the number that a new backup sets
+    // on another thread is not overwritten with one that was read before.
+    int64_t left{nKeysLeftSinceAutoBackup};
+    while (erased && left > 0 && !nKeysLeftSinceAutoBackup.compare_exchange_weak(left, left - 1)) {}
     if (!nWalletBackups) nKeysLeftSinceAutoBackup = 0;
 }
 
@@ -4077,11 +4080,12 @@ std::array<CAmount, 3> CWallet::GetDfcnScaleMixingWork() const
     return work;
 }
 
-std::array<int64_t, 3> CWallet::CountDfcnScaleCoins() const
+std::array<int64_t, 3> CWallet::CountDfcnScaleCoins(bool skip_user_locked) const
 {
     LOCK(cs_wallet);
 
     CoinJoin::LargeCoins coins{};
+    DfcnScaleRoundsMemo dfcn_scale_memo;
     // By all transactions: the wallet's set of unspent coins can lack one that a transaction spent which is conflicted by now, and have one that is
     // spent by a transaction which was abandoned and got into a block after all.
     for (const auto& [hash, wtx] : mapWallet) {
@@ -4093,10 +4097,41 @@ std::array<int64_t, 3> CWallet::CountDfcnScaleCoins() const
         for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
             const CTxOut& txout{wtx.tx->vout[i]};
             if (!IsDfcnScaleCandidate(*this, txout) || !(IsMine(txout) & ISMINE_SPENDABLE) || IsSpent(hash, i)) continue;
+            // As the progress of mixing: not one that the user locked before it was fully mixed, if asked so.
+            const COutPoint outpoint(hash, i);
+            if (skip_user_locked && IsLockedCoin(hash, i) && !m_mixing_locks.count(outpoint) && !IsFullyMixed(outpoint, &dfcn_scale_memo)) continue;
             ++coins[std::find(CoinJoin::LARGE_AMOUNTS.begin(), CoinJoin::LARGE_AMOUNTS.end(), txout.nValue) - CoinJoin::LARGE_AMOUNTS.begin()];
         }
     }
     return coins;
+}
+
+CAmount CWallet::GetAutomaticMixingTarget() const
+{
+    LOCK(cs_wallet);
+    const Balance balance{GetBalance()};
+    CAmount money{balance.m_mine_trusted + balance.m_mine_immature};
+    const auto counted_txs{GetSpendableTXs()};
+    std::set<uint256> trusted_parents;
+    for (const COutPoint& outpoint : setLockedCoins) {
+        const CWalletTx* wtx{GetWalletTx(outpoint.hash)};
+        if (wtx == nullptr || outpoint.n >= wtx->tx->vout.size() || m_mixing_locks.count(outpoint) || IsSpent(outpoint.hash, outpoint.n)) continue;
+        const CTxOut& txout{wtx->tx->vout[outpoint.n]};
+        // Only what the balance above has counted is taken off again.
+        if (!(IsMine(txout) & ISMINE_SPENDABLE) || !counted_txs.count(wtx)) continue;
+        const bool counted{wtx->IsImmatureGenerated() ?
+                               wtx->IsInMainChain() :
+                               IsTrusted(*wtx, trusted_parents) && !(IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE) && IsSpentKey(outpoint.hash, outpoint.n))};
+        if (counted) money -= txout.nValue;
+    }
+    return CoinJoin::GetAutomaticTarget(money);
+}
+
+CWallet::MixingTarget CWallet::GetMixingTarget() const
+{
+    const int amount{CCoinJoinClientOptions::GetAmount()};
+    if (amount == AUTOMATIC_COINJOIN_AMOUNT) return {GetAutomaticMixingTarget(), true};
+    return {amount * COIN, false};
 }
 
 // Note: calculated including unconfirmed,
@@ -4104,8 +4139,16 @@ std::array<int64_t, 3> CWallet::CountDfcnScaleCoins() const
 CWallet::MixingProgress CWallet::GetMixingProgress() const
 {
     MixingProgress ret;
-    ret.m_target = ret.m_small_target = CCoinJoinClientOptions::GetAmount() * COIN;
-    if (!CCoinJoinClientOptions::IsEnabled()) return ret;
+    if (!CCoinJoinClientOptions::IsEnabled()) {
+        // As it is set, 0 for an automatic target: the page that asks does not wait for the wallet while CoinJoin is off.
+        const int amount{CCoinJoinClientOptions::GetAmount()};
+        ret.m_target = ret.m_small_target = amount * COIN;
+        ret.m_automatic_target = amount == AUTOMATIC_COINJOIN_AMOUNT;
+        return ret;
+    }
+    const MixingTarget target{GetMixingTarget()};
+    ret.m_target = ret.m_small_target = target.target;
+    ret.m_automatic_target = target.automatic;
 
     const int asked{CCoinJoinClientOptions::GetRounds()};
     int64_t total_rounds{0}, coins{0};
@@ -4123,12 +4166,20 @@ CWallet::MixingProgress CWallet::GetMixingProgress() const
         if (!CoinJoin::IsDenominatedAmount(value) || it->second.GetDepthInMainChain() < 0) continue;
         add(ret.m_normalized, value, std::min(asked, GetRealOutpointCoinJoinRounds(outpoint)));
     }
-    // As the mixing client: from U the wallet makes DFCN-scale coins for a target that is large enough, and they count toward it.
+    // As the mixing client: from U the wallet makes DFCN-scale coins for a target that is large enough, and they count toward it. They do so toward
+    // every automatic target, but for those that the user locked.
+    std::optional<CoinJoin::LargeCoins> counted;
     const Consensus::Params& consensus{Params().GetConsensus()};
-    if (ret.m_target >= CoinJoin::LARGE_COINS_TARGET &&
+    if ((ret.m_target >= CoinJoin::LARGE_COINS_TARGET || target.automatic) &&
         CoinJoin::DfcnScaleMixingOpenAt(consensus.nV231ActivationHeight, consensus.nDfcnScaleMixingHeightOverride, m_last_block_processed_height)) {
         const Balance bal{GetBalance()};
-        ret.m_small_target = CoinJoin::GetSmallTarget(ret.m_target, bal.m_denominated_trusted + bal.m_denominated_untrusted_pending, CountDfcnScaleCoins());
+        const CAmount small_coins{bal.m_denominated_trusted + bal.m_denominated_untrusted_pending};
+        if (target.automatic) {
+            counted = CountDfcnScaleCoins(/*skip_user_locked=*/true);
+            ret.m_small_target = std::max<CAmount>(0, CoinJoin::GetAutomaticSmallTarget(ret.m_target, small_coins, *counted));
+        } else {
+            ret.m_small_target = CoinJoin::GetSmallTarget(ret.m_target, small_coins, CountDfcnScaleCoins());
+        }
     }
 
     DfcnScaleRoundsMemo dfcn_scale_memo; // CJ4: the coins' histories are walked once for the whole sum
@@ -4152,7 +4203,8 @@ CWallet::MixingProgress CWallet::GetMixingProgress() const
                 mixed ? asked : std::min(asked, GetRealOutpointCoinJoinRounds(outpoint, 0, &dfcn_scale_memo)));
         }
     }
-    ret.m_large_part = std::min(ret.m_target - ret.m_small_target, CoinJoin::GetLargePart(ret.m_dfcn_scale));
+    // Of an automatic target by the coins that the mixing client counts
+    ret.m_large_part = std::min(ret.m_target - ret.m_small_target, counted ? CoinJoin::GetLargePart(*counted) : CoinJoin::GetLargePart(ret.m_dfcn_scale));
     if (coins > 0) ret.m_average_rounds = static_cast<float>(total_rounds) / coins;
     return ret;
 }
@@ -4218,6 +4270,14 @@ bool CWallet::GetBudgetSystemCollateralTX(CTransactionRef& tx, uint256 hash, CAm
     return true;
 }
 
+//! Why coins that are enough do not pay an amount when only mixed ones may be spent. What they hold more is the fee, as there is no change,
+//! unless the network alone asks for more than the limit.
+static bilingual_str MixedCoinsDoNotFit(CAmount network_fee, CAmount max_fee)
+{
+    if (network_fee > max_fee) return TransactionErrorString(TransactionError::MAX_FEE_EXCEEDED);
+    return strprintf(_("Mixed coins are spent whole and without change. The wallet found none that pay this amount with a fee of at most %s %s. Please try another amount."), FormatMoney(max_fee), CURRENCY_UNIT);
+}
+
 bool CWallet::CreateTransactionInternal(
         const std::vector<CRecipient>& vecSend,
         CTransactionRef& tx,
@@ -4227,8 +4287,10 @@ bool CWallet::CreateTransactionInternal(
         const CCoinControl& coin_control,
         FeeCalculation& fee_calc_out,
         bool sign,
-        int nExtraPayloadSize)
+        int nExtraPayloadSize,
+        bool& for_its_coins)
 {
+    for_its_coins = false;
     CAmount nValue = 0;
     bool involveBLSdest = false;
     ReserveDestination reservedest(this);
@@ -4275,6 +4337,7 @@ bool CWallet::CreateTransactionInternal(
     }
 
     int nBytes{0};
+    CAmount network_fee{0}; // the most that the network asked for in any pass
     {
         std::vector<CInputCoin> vecCoins;
         LOCK(cs_wallet);
@@ -4390,6 +4453,7 @@ bool CWallet::CreateTransactionInternal(
                     {
                         if (recipient.fSubtractFeeFromAmount && nFeeSubtract > 0)
                         {
+                            for_its_coins = true;
                             if (txout.nValue < 0)
                                 error = _("The transaction amount is too small to pay the fee");
                             else
@@ -4408,8 +4472,11 @@ bool CWallet::CreateTransactionInternal(
                     nValueIn = 0;
                     std::set<CInputCoin> setCoinsTmp;
                     if (!SelectCoins(vAvailableCoins, nValueToSelect, setCoinsTmp, nValueIn, coin_control, coin_selection_params, bnb_used)) {
+                        for_its_coins = nAmountAvailable >= nValue;
                         if (coin_control.nCoinType == CoinType::ONLY_NONDENOMINATED) {
                             error = _("Unable to locate enough non-denominated funds for this transaction.");
+                        } else if (coin_control.nCoinType == CoinType::ONLY_FULLY_MIXED && nAmountAvailable >= nValueToSelect) {
+                            error = MixedCoinsDoNotFit(network_fee, m_default_max_tx_fee);
                         } else if (coin_control.nCoinType == CoinType::ONLY_FULLY_MIXED) {
                             error = _("Unable to locate enough mixed funds for this transaction.");
                             error = error + Untranslated(" ") + strprintf(_("%s uses exact denominated amounts to send funds, you might simply need to mix some more coins."), gCoinJoinName);
@@ -4446,6 +4513,7 @@ bool CWallet::CreateTransactionInternal(
 
                     if (static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE) {
                         // Do not create oversized transactions (bad-txns-oversize).
+                        for_its_coins = true;
                         error = _("Transaction too large");
                         return false;
                     }
@@ -4463,6 +4531,7 @@ bool CWallet::CreateTransactionInternal(
                 if (!calculateFee(nFeeRet)) {
                     return false;
                 }
+                network_fee = std::max(network_fee, nFeeRet);
                 nFeeFromInputs = 0;
 
                 CTxOut newTxOut;
@@ -4609,6 +4678,7 @@ bool CWallet::CreateTransactionInternal(
             }
 
             if (nMaxTries == 0) {
+                for_its_coins = true;
                 error = _("Exceeded max tries.");
                 return false;
             }
@@ -4646,13 +4716,16 @@ bool CWallet::CreateTransactionInternal(
     }
 
     if (nFeeRet > m_default_max_tx_fee) {
-        error = TransactionErrorString(TransactionError::MAX_FEE_EXCEEDED);
+        for_its_coins = true;
+        // Coins that the user picked are all spent: nothing was looked for among them.
+        error = coin_control.nCoinType == CoinType::ONLY_FULLY_MIXED && !coin_control.HasSelected() ? MixedCoinsDoNotFit(network_fee, m_default_max_tx_fee) : TransactionErrorString(TransactionError::MAX_FEE_EXCEEDED);
         return false;
     }
 
     if (gArgs.GetBoolArg("-walletrejectlongchains", DEFAULT_WALLET_REJECT_LONG_CHAINS)) {
         // Lastly, ensure this tx will pass the mempool's chain limits
         if (!chain().checkChainLimits(tx)) {
+            for_its_coins = true;
             error = _("Transaction has too long of a mempool chain");
             return false;
         }
@@ -4674,6 +4747,86 @@ bool CWallet::CreateTransactionInternal(
     return true;
 }
 
+bool CWallet::CreateMixedTransaction(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, CCoinControl coin_control, FeeCalculation& fee_calc_out, bool sign, int nExtraPayloadSize)
+{
+    // Coins that the user picked are all spent, and those of an address may have to go together: no other choice then
+    if (coin_control.HasSelected() || coin_control.m_avoid_partial_spends) return false;
+    CAmount amount{0};
+    const CRecipient* payer{nullptr}; // the recipient who pays the network
+    CMutableTransaction outputs;
+    for (const CRecipient& recipient : vecSend) {
+        amount += recipient.nAmount;
+        outputs.vout.emplace_back(recipient.nAmount, recipient.scriptPubKey);
+        if (!recipient.fSubtractFeeFromAmount) continue;
+        // Where several pay it, one also pays the rest of the division, and the fewest coins for a sum are not always those that do.
+        if (payer) return false;
+        payer = &recipient;
+    }
+
+    LOCK(cs_wallet);
+    std::vector<COutput> available;
+    AvailableCoins(available, &coin_control);
+    // Confirmed ones at the address of a key, as a mix makes them. Each adds as much to the size as the others, so the fewest need the least fee.
+    int input_bytes{std::numeric_limits<int>::max()};
+    const auto usable = [](const COutput& out) {
+        return out.fSpendable && out.nDepth > 0 && out.nInputBytes > 0 && out.tx->tx->vout[out.i].scriptPubKey.IsPayToPublicKeyHash();
+    };
+    for (const COutput& out : available) if (usable(out)) input_bytes = std::min(input_bytes, out.nInputBytes);
+    std::map<CAmount, std::vector<COutPoint>> coins;
+    DenominationCount count;
+    for (const COutput& out : available) {
+        if (!usable(out) || out.nInputBytes != input_bytes) continue; // a larger one is that of an uncompressed key
+        const CAmount value{out.tx->tx->vout[out.i].nValue};
+        coins[value].emplace_back(out.tx->GetHash(), out.i);
+        ++count[value];
+    }
+    for (auto& [_, outpoints] : coins) Shuffle(outpoints.begin(), outpoints.end(), FastRandomContext());
+
+    coin_control.destChange = PKHash{}; // there is no change, and with an address for it no key of the wallet is taken
+    coin_control.fAllowOtherInputs = false;
+    // The size without inputs, whose number takes a byte or more, as CreateTransactionInternal counts it, and the rate that it asks for
+    int64_t size{static_cast<int64_t>(::GetSerializeSize(outputs, PROTOCOL_VERSION))};
+    if (nExtraPayloadSize != 0) size += GetSizeOfCompactSize(nExtraPayloadSize) + nExtraPayloadSize;
+    CAmount fee_per_k{GetMinimumFeeRate(*this, coin_control, /*feeCalc=*/nullptr).GetFeePerK()};
+    CAmount sum{amount - 1};
+    for (int tries{0}; tries < 10000; ++tries) { // with the default limit there are about a hundred sums
+        const DenominationCount choice{LeastDenominations(count, sum + 1)};
+        sum = 0;
+        int64_t inputs{0};
+        for (const auto& [value, number] : choice) {
+            sum += number * value;
+            inputs += number;
+        }
+        const CAmount more{sum - amount};
+        if (inputs == 0 || more > m_default_max_tx_fee) return false; // the next sums hold even more
+        const int64_t bytes{size + GetSizeOfCompactSize(inputs) - 1 + inputs * input_bytes};
+        if (bytes >= MAX_STANDARD_TX_SIZE) continue;
+        const CAmount asked{GetFeeNoOverflow(fee_per_k, bytes).value_or(MAX_MONEY)};
+        if (payer ? asked > m_default_max_tx_fee - more || IsDust(CTxOut(payer->nAmount - asked, payer->scriptPubKey), chain().relayDustFee()) : asked > more) continue;
+
+        coin_control.UnSelectAll();
+        for (const auto& [value, number] : choice) {
+            for (int64_t i{0}; i < number; ++i) coin_control.Select(coins.at(value)[i]);
+        }
+        CTransactionRef made;
+        CAmount fee{0};
+        int change_pos{nChangePosInOut};
+        bilingual_str error; // that of the choice at random stays
+        FeeCalculation fee_calc;
+        bool for_its_coins;
+        if (CreateTransactionInternal(vecSend, made, fee, change_pos, error, coin_control, fee_calc, sign, nExtraPayloadSize, for_its_coins)) {
+            tx = made;
+            nFeeRet = fee;
+            nChangePosInOut = change_pos;
+            fee_calc_out = fee_calc;
+            return true;
+        }
+        if (!for_its_coins) return false;
+        fee_per_k = GetMinimumFeeRate(*this, coin_control, /*feeCalc=*/nullptr).GetFeePerK(); // it was a lower one before
+    }
+    return false;
+}
+
 bool CWallet::CreateTransaction(
         const std::vector<CRecipient>& vecSend,
         CTransactionRef& tx,
@@ -4687,7 +4840,18 @@ bool CWallet::CreateTransaction(
 {
     int nChangePosIn = nChangePosInOut;
     Assert(!tx); // tx is an out-param. TODO change the return type from bool to tx (or nullptr)
-    bool res = CreateTransactionInternal(vecSend, tx, nFeeRet, nChangePosInOut, error, coin_control, fee_calc_out, sign, nExtraPayloadSize);
+    bool for_its_coins;
+    bool res = CreateTransactionInternal(vecSend, tx, nFeeRet, nChangePosInOut, error, coin_control, fee_calc_out, sign, nExtraPayloadSize, for_its_coins);
+    if (!res && for_its_coins && coin_control.nCoinType == CoinType::ONLY_FULLY_MIXED) {
+        res = CreateMixedTransaction(vecSend, tx, nFeeRet, nChangePosInOut = nChangePosIn, coin_control, fee_calc_out, sign, nExtraPayloadSize);
+        if (res) return true;
+    }
+    // Only where the amount is the reason, and not for coins that the user picked
+    if (!res && coin_control.nCoinType == CoinType::ONLY_FULLY_MIXED && !coin_control.HasSelected() && vecSend.size() == 1 && vecSend.front().nAmount > 0 &&
+        (error.original == MixedCoinsDoNotFit(/*network_fee=*/0, m_default_max_tx_fee).original ||
+         error.original.rfind(_("Unable to locate enough mixed funds for this transaction.").original, 0) == 0)) {
+        error = error + SuggestMixedAmounts(vecSend.front(), coin_control, nExtraPayloadSize);
+    }
     // try with avoidpartialspends unless it's enabled already
     if (res && nFeeRet > 0 /* 0 means non-functional fee rate estimation */ && m_max_aps_fee > -1 && !coin_control.m_avoid_partial_spends) {
         CCoinControl tmp_cc = coin_control;
@@ -4704,7 +4868,7 @@ bool CWallet::CreateTransaction(
         int nChangePosInOut2 = nChangePosIn;
         bilingual_str error2; // fired and forgotten; if an error occurs, we discard the results
         FeeCalculation fee_calc_out2;
-        if (CreateTransactionInternal(vecSend, tx2, nFeeRet2, nChangePosInOut2, error2, tmp_cc, fee_calc_out2, sign, nExtraPayloadSize)) {
+        if (CreateTransactionInternal(vecSend, tx2, nFeeRet2, nChangePosInOut2, error2, tmp_cc, fee_calc_out2, sign, nExtraPayloadSize, for_its_coins)) {
             // if fee of this alternative one is within the range of the max fee, we use this one
             const bool use_aps = nFeeRet2 <= nFeeRet + m_max_aps_fee;
             WalletLogPrintf("Fee non-grouped = %lld, grouped = %lld, using %s\n", nFeeRet, nFeeRet2, use_aps ? "grouped" : "non-grouped");
@@ -4717,6 +4881,75 @@ bool CWallet::CreateTransaction(
         }
     }
     return res;
+}
+
+std::pair<CAmount, CAmount> CWallet::NearestMixedAmounts(const CRecipient& recipient, const CCoinControl& coin_control, bool check_first, int nExtraPayloadSize)
+{
+    // With a limit that the user raised, the choice of coins at random, which comes first for each payment, can cost as much more: nothing is named then.
+    if (!MoneyRange(recipient.nAmount) || m_default_max_tx_fee > DEFAULT_TRANSACTION_MAXFEE) return {};
+    DenominationCount coins;
+    {
+        LOCK(cs_wallet);
+        std::vector<COutput> available;
+        AvailableCoins(available, &coin_control);
+        std::optional<int> input_bytes;
+        for (const COutput& out : available) {
+            if (!out.fSpendable) continue;
+            const CTxOut& txout{out.tx->tx->vout[out.i]};
+            if (!input_bytes) input_bytes = out.nInputBytes;
+            // The choice at random can take a coin of another kind, which can be larger, or one that the wallet cannot sign for alone.
+            if (!txout.scriptPubKey.IsPayToPublicKeyHash() || out.nInputBytes != *input_bytes) return {};
+            if (out.nDepth > 0) ++coins[txout.nValue];
+        }
+    }
+    if (check_first) {
+        CAmount all{0};
+        for (const auto& [value, number] : coins) all += number * value;
+        // What the coins hold more is the fee: nothing more is not enough, unless the recipient pays it
+        const CAmount least{recipient.nAmount + (recipient.fSubtractFeeFromAmount ? 0 : 1)};
+        const CAmount sum{NearestDenominationSums(coins, least).second};
+        if (all < least || sum - recipient.nAmount <= m_default_max_tx_fee) return {0, 0};
+    }
+    // A round amount that coins of this sum pay, 0 if there is none: the sum rounded down, by a 500th at most, and less where the fee
+    // may not be that much. The network fee has to fit, too.
+    const auto payable = [&](CAmount sum) -> CAmount {
+        for (CAmount unit{COIN}; unit >= COIN / 100000; unit /= 10) {
+            if (sum < 1000 * unit) continue;
+            // Many small coins can hold less more than a round amount than their fee: the next one below, too
+            for (CAmount amount{(sum - 1) / unit * unit}, tries{0}; amount > 0 && tries < 2; amount -= unit, ++tries) {
+                CTransactionRef tx;
+                CAmount fee{0};
+                int change_pos{-1};
+                FeeCalculation fee_calc;
+                if (!CreateMixedTransaction({{recipient.scriptPubKey, amount, recipient.fSubtractFeeFromAmount}}, tx, fee, change_pos, coin_control, fee_calc, /*sign=*/false, nExtraPayloadSize)) continue;
+                // Of these coins and no others: one more, for the network fee, would be lost to the fee with all that it holds
+                if (fee <= sum - amount + (recipient.fSubtractFeeFromAmount ? m_default_max_tx_fee : 0)) return amount;
+            }
+        }
+        return 0;
+    };
+    CAmount below{0}, above{0};
+    const auto found = [&](CAmount amount) {
+        if (amount < recipient.nAmount) below = std::max(below, amount);
+        if (amount > recipient.nAmount) above = amount;
+    };
+    found(payable(NearestDenominationSums(coins, recipient.nAmount).first));
+    // The next sum above, or the one after it: with its fee the next one can pay less than the amount.
+    CAmount sum{recipient.nAmount};
+    for (int next{0}; next < 3 && above == 0; ++next) {
+        sum = NearestDenominationSums(coins, sum + 1).second;
+        if (sum == 0) break;
+        found(payable(sum));
+    }
+    return {below, above};
+}
+
+bilingual_str CWallet::SuggestMixedAmounts(const CRecipient& recipient, const CCoinControl& coin_control, int nExtraPayloadSize)
+{
+    const auto [below, above] = NearestMixedAmounts(recipient, coin_control, /*check_first=*/false, nExtraPayloadSize);
+    if (below == 0 && above == 0) return {};
+    if (below == 0 || above == 0) return Untranslated(" ") + strprintf(_("You can send %s %s instead."), FormatMoney(std::max(below, above)), CURRENCY_UNIT);
+    return Untranslated(" ") + strprintf(_("You can send %s or %s %s instead."), FormatMoney(below), FormatMoney(above), CURRENCY_UNIT);
 }
 
 CWallet::CommitResult CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm)
@@ -6272,7 +6505,8 @@ bool CWallet::TryAutoBackupWallet(const fs::path& wallet_path, bilingual_str& er
         made = true;
 
         // Update nKeysLeftSinceAutoBackup using current external keypool size
-        nKeysLeftSinceAutoBackup = KeypoolCountExternalKeys();
+        auto legacy_spk_man = GetLegacyScriptPubKeyMan();
+        nKeysLeftSinceAutoBackup = legacy_spk_man ? legacy_spk_man->CountKeysLeft() : KeypoolCountExternalKeys();
         WalletLogPrintf("nKeysLeftSinceAutoBackup: %d\n", nKeysLeftSinceAutoBackup.load());
         if (IsLocked(true)) {
             warnings.push_back(_("Wallet is locked, can't replenish keypool! Automatic backups and mixing are disabled, please unlock your wallet to replenish keypool."));

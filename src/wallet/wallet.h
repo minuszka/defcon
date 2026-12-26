@@ -976,7 +976,7 @@ private:
     // Reset coinjoin and reset key counter
     void NewKeyPoolCallback() override;
 
-    // Decreases amount of nKeysLeftSinceAutoBackup after KeepDestination
+    // Counts a key that left the key pool for good off nKeysLeftSinceAutoBackup, which does not go below 0
     void KeepDestinationCallback(bool erased) override;
 
     /** Interface for accessing chain state. */
@@ -1037,7 +1037,13 @@ private:
     //! Addresses whose outputs never stake (setstakingexclusion), read from destdata with the wallet.
     std::set<CTxDestination> m_staking_excluded GUARDED_BY(cs_wallet);
 
-    bool CreateTransactionInternal(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, const CCoinControl& coin_control, FeeCalculation& fee_calc_out,  bool sign, int nExtraPayloadSize);
+    //! `for_its_coins`: whether it failed for the coins that were chosen, so that others can still do.
+    bool CreateTransactionInternal(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, const CCoinControl& coin_control, FeeCalculation& fee_calc_out,  bool sign, int nExtraPayloadSize, bool& for_its_coins);
+    /** A payment from fully mixed coins only, for which the choice at random found none that do. What they hold more than the amount is the fee, as
+     *  there is no change. So this one goes through the sums that they make, from the least up, and takes the first that pays. */
+    bool CreateMixedTransaction(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, CCoinControl coin_control, FeeCalculation& fee_calc_out, bool sign, int nExtraPayloadSize);
+    //! The amounts of NearestMixedAmounts as a sentence, or none
+    bilingual_str SuggestMixedAmounts(const CRecipient& recipient, const CCoinControl& coin_control, int nExtraPayloadSize);
 
     /**
      * Catch wallet up to current chain, scanning new blocks, updating the best
@@ -1106,6 +1112,11 @@ public:
     bool StartMixing();
     void StopMixing() { m_mixing = false; }
     bool IsMixing() const { return m_mixing; }
+
+    //! What mixing does, and since when the wallet has finished no mix: its last one, or the start of mixing. The CoinJoin client
+    //! writes them, the activity once a second. They are read without a lock, so that the page never waits for the wallet or the client.
+    std::atomic<interfaces::CoinJoin::Activity> m_mixing_activity{interfaces::CoinJoin::Activity::NONE};
+    std::atomic<int64_t> m_no_mix_since{0};
 
     // Map from governance object hash to governance object, they are added by gobject_prepare.
     std::map<uint256, Governance::Object> m_gobjects;
@@ -1217,8 +1228,8 @@ public:
     std::array<CAmount, 3> GetDfcnScaleMixingWork() const;
 
     //! How many coins of 10000.1, 1000.01 and 100.001 count toward the target of mixing: all that mixing takes or has mixed, those too that are
-    //! locked or not confirmed yet.
-    std::array<int64_t, 3> CountDfcnScaleCoins() const;
+    //! locked or not confirmed yet. With skip_user_locked not those that the user locked before they were fully mixed.
+    std::array<int64_t, 3> CountDfcnScaleCoins(bool skip_user_locked = false) const;
 
     std::vector<CompactTallyItem> SelectCoinsGroupedByAddresses(bool fSkipDenominated = true, bool fAnonymizable = true, bool fSkipUnconfirmed = true, int nMaxOupointsPerAddress = -1) const;
 
@@ -1256,6 +1267,12 @@ public:
     std::optional<uint64_t> LockCoinForMixing(const COutPoint& output) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether the coin still has the lock with this id. */
     bool IsLockedForMixing(const COutPoint& output, uint64_t id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether a mixing session holds a coin: its collateral, the inputs of its entry, or those of a mix not seen yet. */
+    bool HasMixingLocks() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet)
+    {
+        AssertLockHeld(cs_wallet);
+        return !m_mixing_locks.empty();
+    }
     /** Releases the lock with this id, if the coin still has it. */
     void UnlockCoinForMixing(const COutPoint& output, uint64_t id) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::vector<COutPoint> ListLockedCoins() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1369,6 +1386,15 @@ public:
                        CAmount* dfcn_scale_anonymized = nullptr, CAmount* dfcn_scale_denominated = nullptr) const;
 
     CAmount GetAnonymizableBalance(bool fSkipDenominated = false, bool fSkipUnconfirmed = true) const;
+    /** The mixing target that this wallet chooses by its balance: also by what is immature in it, but not by coins that are locked, by the user
+     *  or as the collateral of a masternode. Those that a mixing session has locked count. */
+    CAmount GetAutomaticMixingTarget() const;
+    //! How much of this wallet's money is to be mixed, and whether the wallet has chosen that: both by one reading of the setting
+    struct MixingTarget {
+        CAmount target;
+        bool automatic;
+    };
+    MixingTarget GetMixingTarget() const;
     /** What the progress of mixing shows; but for the target, zero while CoinJoin is disabled. The coins of the DFCN-scale
      *  amounts are mixed whatever the target is, so they are kept apart from those of the five small amounts. Of
      *  them only those count that are fully mixed or that mixing takes: not one that the user locked before, nor one that
@@ -1380,6 +1406,7 @@ public:
         CAmount m_dfcn_scale_mixed{0};      //! the fully mixed ones of them
         float m_average_rounds{0};          //! of all these coins, small ones too
         CAmount m_target{0};                //! how much the user wants to be mixed
+        bool m_automatic_target{false};     //! whether the wallet has chosen that by its balance
         CAmount m_small_target{0};          //! the part of it for small coins: where the wallet makes DFCN-scale coins, too, what those leave
         CAmount m_large_part{0};            //! what DFCN-scale coins that are mixed or that mixing takes are of the other part
     };
@@ -1450,6 +1477,11 @@ public:
      * @note passing nChangePosInOut as -1 will result in setting a random position
      */
     bool CreateTransaction(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, const CCoinControl& coin_control, FeeCalculation& fee_calc_out, bool sign = true, int nExtraPayloadSize = 0);
+    /** For a payment that fully mixed coins could not make: amounts that they can, 0 where there is none. One below, and one above that the next
+     *  larger sum of coins pays, each a round one. Each was tried with these coins and this fee rate, by the search that a payment of it ends with.
+     *  With `check_first`, for an amount that is still being typed and with no coins picked, nothing is tried and both are 0 unless there are
+     *  enough of these coins and they only do not add up to it: that takes one look at them. */
+    std::pair<CAmount, CAmount> NearestMixedAmounts(const CRecipient& recipient, const CCoinControl& coin_control, bool check_first, int nExtraPayloadSize = 0);
     //! Result of recording and optionally submitting a transaction.
     enum class CommitResult { RECORDED, SUBMITTED, REJECTED, UNKNOWN };
 

@@ -168,6 +168,11 @@ public:
         bool in_use{false}; // the GUI's thread does not wait for the database
         return m_wallet->AutoBackupWallet(wallet_path, error_string, warnings, /*made=*/nullptr, &in_use);
     }
+    std::optional<std::pair<interfaces::CoinJoin::Activity, int64_t>> getMixingActivity() override
+    {
+        if (!m_wallet->IsMixing()) return std::nullopt;
+        return std::make_pair(m_wallet->m_mixing_activity.load(), m_wallet->m_no_mix_since.load());
+    }
     int64_t getKeysLeftSinceAutoBackup() override { return m_wallet->nKeysLeftSinceAutoBackup; }
     std::string getWalletName() override { return m_wallet->GetName(); }
     bool getNewDestination(const std::string label, CTxDestination& dest) override
@@ -304,6 +309,18 @@ public:
         }
         return tx;
     }
+    bool tryGetNearestMixedAmounts(const CRecipient& recipient,
+        const CCoinControl& coin_control,
+        CAmount& below,
+        CAmount& above) override
+    {
+        TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
+        if (!locked_wallet) {
+            return false;
+        }
+        std::tie(below, above) = m_wallet->NearestMixedAmounts(recipient, coin_control, /*check_first=*/true);
+        return true;
+    }
     void commitTransaction(CTransactionRef tx,
         WalletValueMap value_map,
         WalletOrderForm order_form) override
@@ -403,15 +420,18 @@ public:
     }
     WalletBalances getBalances() override
     {
-        // The DFCN-scale mixed coins in the same walk under the same lock (CJ4; zero while CoinJoin is disabled).
-        CAmount dfcn_scale_anonymized{0};
-        const auto bal = m_wallet->GetBalance(/*min_depth=*/0, /*avoid_reuse=*/true, /*fAddLocked=*/false, /*coinControl=*/nullptr, &dfcn_scale_anonymized);
+        // The DFCN-scale coins in the same walk under the same lock (CJ4; zero while CoinJoin is disabled).
+        CAmount dfcn_scale_anonymized{0}, dfcn_scale_denominated{0};
+        const auto bal = m_wallet->GetBalance(/*min_depth=*/0, /*avoid_reuse=*/true, /*fAddLocked=*/false, /*coinControl=*/nullptr,
+                                              &dfcn_scale_anonymized, &dfcn_scale_denominated);
         WalletBalances result;
         result.balance = bal.m_mine_trusted;
         result.unconfirmed_balance = bal.m_mine_untrusted_pending;
         result.immature_balance = bal.m_mine_immature;
         result.anonymized_balance = bal.m_anonymized;
         result.dfcn_scale_anonymized_balance = dfcn_scale_anonymized;
+        result.denominated_balance = bal.m_denominated_trusted + bal.m_denominated_untrusted_pending;
+        result.dfcn_scale_denominated_balance = dfcn_scale_denominated;
         result.have_watch_only = haveWatchOnly();
         if (result.have_watch_only) {
             result.watch_only_balance = bal.m_watchonly_trusted;
@@ -438,20 +458,11 @@ public:
     {
         return m_wallet->GetAnonymizableBalance(fSkipDenominated, fSkipUnconfirmed);
     }
-    CAmount getDenominatedBalance(bool unconfirmed) override
-    {
-        const auto bal = m_wallet->GetBalance();
-        if (unconfirmed) {
-            return bal.m_denominated_untrusted_pending;
-        } else {
-            return bal.m_denominated_trusted;
-        }
-    }
     WalletMixingProgress getMixingProgress() override
     {
         const auto progress{m_wallet->GetMixingProgress()};
         return {progress.m_normalized, progress.m_dfcn_scale, progress.m_dfcn_scale_normalized, progress.m_dfcn_scale_mixed, progress.m_average_rounds,
-                progress.m_target, progress.m_small_target, progress.m_large_part};
+                progress.m_target, progress.m_small_target, progress.m_large_part, progress.m_automatic_target};
     }
     CAmount getAvailableBalance(const CCoinControl& coin_control) override
     {

@@ -26,6 +26,8 @@ static constexpr int MAX_COINJOIN_AMOUNT = MAX_MONEY / COIN;
 static constexpr int DEFAULT_COINJOIN_SESSIONS = 4;
 static constexpr int DEFAULT_COINJOIN_ROUNDS = 4;
 static constexpr int DEFAULT_COINJOIN_AMOUNT = 1000;
+//! In place of an amount: each wallet has a target by its balance (CWallet::GetMixingTarget).
+static constexpr int AUTOMATIC_COINJOIN_AMOUNT = 0;
 static constexpr int DEFAULT_COINJOIN_DENOMS_GOAL = 50;
 static constexpr int DEFAULT_COINJOIN_DENOMS_HARDCAP = 300;
 
@@ -60,6 +62,7 @@ public:
     static int GetSessions() { return CCoinJoinClientOptions::Get().nCoinJoinSessions; }
     static int GetRounds() { return CCoinJoinClientOptions::Get().nCoinJoinRounds; }
     static int GetRandomRounds() { return CCoinJoinClientOptions::Get().nCoinJoinRandomRounds; }
+    //! The target of every wallet, or AUTOMATIC_COINJOIN_AMOUNT
     static int GetAmount() { return CCoinJoinClientOptions::Get().nCoinJoinAmount; }
     static int GetDenomsGoal() { return CCoinJoinClientOptions::Get().nCoinJoinDenomsGoal; }
     static int GetDenomsHardCap() { return CCoinJoinClientOptions::Get().nCoinJoinDenomsHardCap; }

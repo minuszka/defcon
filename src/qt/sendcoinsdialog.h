@@ -33,6 +33,7 @@ class QGridLayout;
 class QLabel;
 class QFile;
 class QScrollArea;
+class QTimer;
 QT_END_NAMESPACE
 
 /** Dialog for sending bitcoins */
@@ -88,6 +89,15 @@ private:
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     bool fNewRecipientAllowed;
     bool send(const QList<SendCoinsRecipient>& recipients, QString& question_string, QString& informative_text, QString& detailed_text);
+    //! A payment that mixed coins cannot make without change, made from the fewest of them that cover it and the highest fee, with
+    //! change. None if they are not enough, if the user picked the coins, or if the wallet cannot make this one either.
+    std::unique_ptr<WalletModelTransaction> prepareMixedWithChange(const QList<SendCoinsRecipient>& recipients);
+    //! Whether m_current_transaction is such a payment
+    bool m_mixed_with_change{false};
+    //! CoinJoin page: says under the amount that mixed coins cannot pay it without change, and what they can pay instead.
+    void updateMixedAmountHint();
+    //! Does that shortly after the last change, null on the other page
+    QTimer* m_mixed_amount_timer{nullptr};
     //! Whether m_current_transaction spends fully mixed coins though others would be enough: the question offers those then
     bool m_others_enough{false};
     //! Whether the user has chosen those at the question
