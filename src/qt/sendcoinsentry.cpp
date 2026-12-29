@@ -146,6 +146,12 @@ SendCoinsEntry::SendCoinsEntry(QWidget* parent) :
     GUIUtil::updateFonts();
 
     // Connect signals
+    connect(ui->payAmount, &BitcoinAmountField::valueChanged, this, [this] {
+        if (!m_whole_balance || amount() == *m_whole_balance) return;
+        m_whole_balance.reset();
+        ui->checkboxSubtractFeeFromAmount->setChecked(false); // the recipient gets what is typed now
+    });
+    connect(ui->checkboxSubtractFeeFromAmount, &QCheckBox::clicked, this, [this] { m_whole_balance.reset(); });
     connect(ui->payAmount, &BitcoinAmountField::valueChanged, this, &SendCoinsEntry::payAmountChanged);
     connect(ui->checkboxSubtractFeeFromAmount, &QCheckBox::toggled, this, &SendCoinsEntry::subtractFeeFromAmountChanged);
     connect(ui->deleteButton, &QPushButton::clicked, this, &SendCoinsEntry::deleteClicked);
@@ -309,9 +315,8 @@ void SendCoinsEntry::clear()
     ui->payTo->clear();
     ui->addAsLabel->clear();
     ui->payAmount->clear();
-    if (model && model->getOptionsModel()) {
-        ui->checkboxSubtractFeeFromAmount->setChecked(model->getOptionsModel()->getSubFeeFromAmount());
-    }
+    m_whole_balance.reset();
+    ui->checkboxSubtractFeeFromAmount->setChecked(false);
     ui->messageTextLabel->clear();
     ui->messageTextLabel->hide();
     ui->messageLabel->hide();
@@ -327,11 +332,6 @@ void SendCoinsEntry::clear()
 
     // update the display unit, to not use the default ("BTC")
     updateDisplayUnit();
-}
-
-void SendCoinsEntry::checkSubtractFeeFromAmount()
-{
-    ui->checkboxSubtractFeeFromAmount->setChecked(true);
 }
 
 void SendCoinsEntry::deleteClicked()
@@ -452,6 +452,14 @@ void SendCoinsEntry::setAddress(const QString &address)
 void SendCoinsEntry::setAmount(const CAmount &amount)
 {
     ui->payAmount->setValue(amount);
+}
+
+void SendCoinsEntry::setWholeBalance(const CAmount& amount)
+{
+    // A box that the user checked is not unchecked with the next amount.
+    if (m_whole_balance || !ui->checkboxSubtractFeeFromAmount->isChecked()) m_whole_balance = amount;
+    ui->checkboxSubtractFeeFromAmount->setChecked(true);
+    setAmount(amount);
 }
 
 void SendCoinsEntry::setAmountHint(const QString& html)

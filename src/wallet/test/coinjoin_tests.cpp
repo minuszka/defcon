@@ -862,7 +862,8 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_balance_after_all_coins_are_released, CTransact
     BOOST_CHECK(counted_again);
 }
 
-// A mix that is abandoned gives its coins back: the mixed and the denominated balance have these, and not what the mix would have paid, too.
+// A mix that is abandoned gives its coins back: the mixed and the denominated balance have these, and not what the mix would have paid, too. So it is with the number of
+// coins that the wallet goes by when it makes others, and with the progress.
 BOOST_FIXTURE_TEST_CASE(coinjoin_an_abandoned_mix_counts_once, CTransactionBuilderTestSetup)
 {
     struct RestoreOptions {
@@ -881,6 +882,11 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_an_abandoned_mix_counts_once, CTransactionBuild
         CAmount mixed{0}, all{0};
         const auto balance{wallet->GetBalance(/*min_depth=*/0, /*avoid_reuse=*/false, /*fAddLocked=*/false, /*coinControl=*/nullptr, &mixed, &all)};
         return std::make_pair(balance.m_anonymized + mixed, balance.m_denominated_trusted + balance.m_denominated_untrusted_pending + all);
+    };
+    const CAmount small{CoinJoin::DenominationToAmount(1 << 0)};
+    const auto check_one_small_coin = [&] {
+        BOOST_CHECK_EQUAL(wallet->CountInputsWithAmount(small), 1);
+        BOOST_CHECK_EQUAL(wallet->GetMixingProgress().m_normalized, small);
     };
     std::pair<CAmount, CAmount> once{0, 0};
     for (const int bit : {0, 5}) { // 10.0001 and 100.001
@@ -901,13 +907,22 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_an_abandoned_mix_counts_once, CTransactionBuild
         const CTransactionRef mix{MakeTransactionRef(mtx)};
         BOOST_REQUIRE(wallet->AddToWallet(mix, {}) != nullptr && Spent(coin));
         BOOST_CHECK(totals() == once);
+        check_one_small_coin();
         BOOST_REQUIRE(wallet->AbandonTransaction(mix->GetHash()) && !Spent(coin));
         BOOST_CHECK(totals() == once);
+        check_one_small_coin();
         // It can still come back: the wallet is told of it, as when it is in the mempool again.
         wallet->transactionAddedToMempool(mix, /*nAcceptTime=*/GetTime(), /*mempool_sequence=*/0);
         BOOST_REQUIRE(Spent(coin));
         BOOST_CHECK(totals() == once);
+        check_one_small_coin();
     }
+    // Nor do they go by somebody else's payment that is not in the mempool.
+    CMutableTransaction payment;
+    payment.vin.emplace_back(COutPoint{uint256::ONE, 0});
+    payment.vout.emplace_back(small, new_script());
+    BOOST_REQUIRE(wallet->AddToWallet(MakeTransactionRef(payment), {}) != nullptr);
+    check_one_small_coin();
 }
 
 // How many rounds the wallet counts for a coin of an old amount depends on which coins it was asked for before, as in v23.0.0. So the balance still asks for the
@@ -6263,6 +6278,20 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_helps_others_with_a_mixed_coin, MasternodeListT
     LockAllBut({mixed, raw_one, collateral, spare});
     queues.Set({queue(TEN)});
     BOOST_CHECK(attempt() && session.HelpsOthers() && session.nSessionDenom == TEN);
+    BOOST_CHECK(ends());
+    // Not one that is full by then
+    LockAllBut({mixed, raw_one, collateral, spare});
+    CCoinJoinQueue full{queue(TEN)};
+    full.fFull = true;
+    queues.Set({full});
+    attempt();
+    BOOST_CHECK((queues.Tried() == std::vector<bool>{true}) && !session.HelpsOthers());
+    BOOST_CHECK(ends());
+    // It does not hide the next one, which another masternode has open for the same amount
+    LockAllBut({mixed, raw_one, collateral, spare});
+    queues.Set({full, CCoinJoinQueue{TEN, other->collateralOutpoint, other->proTxHash, now, /*fReady=*/false}});
+    CDeterministicMNCPtr helped;
+    BOOST_CHECK(attempt() && session.HelpsOthers() && session.GetMixingMasternodeInfo(helped) && helped->proTxHash == other->proTxHash);
     BOOST_CHECK(ends());
 
     // By the client's own attempts, with one session: while that helps, and at the attempts that come meanwhile, there is still nothing to mix.

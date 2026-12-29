@@ -3381,6 +3381,78 @@ void AbyssTests::topMenuOpenShown()
     for (QToolButton* button : buttons) QCOMPARE(button->focusPolicy(), Qt::TabFocus);
 }
 
+void AbyssTests::feeOutOfTheWholeBalance()
+{
+    // On both send pages the fee is added to the amount at first, whatever an older version saved. "Use available balance" takes it out of the amount, and only while the amount is that.
+    // What the user checks stays. Clear and the next recipient start again.
+    RestoreAppearance restore;
+    QSettings().setValue("SubFeeFromAmount", true);
+    const auto forget = interfaces::MakeHandler([] { QSettings().remove("SubFeeFromAmount"); });
+    for (const char* theme : {"Abyss", "Light"}) {
+        Theme(theme);
+        WalletFixture fixture(m_node);
+        // A payment of 5, ten blocks deep (its input is made up)
+        const QString own = fixture.model->getAddressTableModel()->addRow(AddressTableModel::Receive, "", "");
+        const CBlockIndex* tip = WITH_LOCK(::cs_main, return fixture.chain.m_node.chainman->ActiveChain().Tip());
+        const CBlockIndex* deep = tip->GetAncestor(tip->nHeight - 10);
+        WITH_LOCK(fixture.wallet->cs_wallet, fixture.wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
+        CMutableTransaction fund;
+        fund.vin.emplace_back(COutPoint(uint256S("0700000000000000000000000000000000000000000000000000000000000000"), 0));
+        fund.vout.emplace_back(5 * COIN, GetScriptForDestination(DecodeDestination(own.toStdString())));
+        QVERIFY(fixture.wallet->AddToWallet(MakeTransactionRef(std::move(fund)), CWalletTx::Confirmation(CWalletTx::CONFIRMED, deep->nHeight, deep->GetBlockHash(), 1)));
+        for (const bool coinjoin : {false, true}) {
+            SendCoinsDialog send(coinjoin);
+            send.setClientModel(fixture.client.get());
+            send.setModel(fixture.model.get());
+            send.resize(1026, 850);
+            send.show(); Settle();
+            const auto last = [&send] { // the recipient that was added last
+                SendCoinsEntry* entry{nullptr};
+                for (auto* one : send.findChildren<SendCoinsEntry*>()) if (one->isVisible()) entry = one;
+                return entry;
+            };
+            const auto box = [](SendCoinsEntry* entry) { return entry->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount"); };
+            auto* entry = last();
+            auto* fee = box(entry);
+            auto* amount = entry->findChild<BitcoinAmountField*>("payAmount");
+            auto* line = amount->findChild<QLineEdit*>();
+            const auto type = [&](const char* text) { line->selectAll(); QTest::keyClicks(line, text); };
+            const auto use_all = [&] {
+                // This wallet has no mixed coins for the button of the CoinJoin page: what it does with some
+                if (coinjoin) entry->setWholeBalance(5 * COIN); else entry->findChild<QPushButton*>("useAvailableBalanceButton")->click();
+            };
+            QVERIFY(!fee->isChecked());
+            type("1");
+            QVERIFY(amount->value() == COIN && !fee->isChecked());
+            use_all();
+            QVERIFY(amount->value() == 5 * COIN && fee->isChecked());
+            use_all();
+            QVERIFY(amount->value() == 5 * COIN && fee->isChecked());
+            type("4");
+            QVERIFY(amount->value() == 4 * COIN && !fee->isChecked());
+            // By hand it stays as it was put, with another amount and with all
+            fee->click();
+            type("2");
+            QVERIFY(fee->isChecked());
+            use_all();
+            type("3");
+            QVERIFY(amount->value() == 3 * COIN && fee->isChecked());
+            fee->click();
+            type("4");
+            QVERIFY(!fee->isChecked());
+            use_all();
+            fee->click(); fee->click(); // off and on again
+            type("3");
+            QVERIFY(fee->isChecked());
+            send.findChild<QPushButton*>("addButton")->click(); Settle();
+            QVERIFY(last() != entry && !box(last())->isChecked());
+            box(last())->click();
+            send.findChild<QPushButton*>("clearButton")->click(); Settle();
+            QVERIFY(!box(last())->isChecked());
+        }
+    }
+}
+
 void AbyssTests::sendAmountRow()
 {
     // U17, 2: in Abyss the recipient card's "Use available balance" button
@@ -8277,8 +8349,12 @@ void AbyssTests::focusScrollsIntoView()
     window.show(); Settle();
     window.resize(1500, 2000); Settle();
     // The sync overlay keeps the focus on its close button while it is up:
-    // closed as the user closes it.
-    if (auto* overlay = window.findChild<ModalOverlay*>()) overlay->showHide(true, true);
+    // closed as the user closes it. It slides out of the window then, and a
+    // click before it is gone would land on it.
+    if (auto* overlay = window.findChild<ModalOverlay*>()) {
+        overlay->showHide(true, true);
+        QTRY_VERIFY(!overlay->isVisible());
+    }
     QApplication::setActiveWindow(&window);
     Settle();
     SendCoinsDialog* send = nullptr;
@@ -16275,8 +16351,9 @@ void AbyssTests::receiveMadeAddressPaid()
         const CTxDestination dest = DecodeDestination(address.toStdString());
         return IsValidDestination(dest) && fixture.model->wallet().isSpendable(dest);
     };
-    // The pool's next key, given back when the reservation ends.
+    // The pool's next key, given back when the reservation ends: under the wallet's lock, too, as the wallet then calls the Receive page, which asks it.
     const auto next_key = [&] {
+        LOCK(fixture.wallet->cs_wallet);
         ReserveDestination peek(fixture.wallet.get());
         CTxDestination dest;
         return peek.GetReservedDestination(dest, /*internal=*/false) ? QString::fromStdString(EncodeDestination(dest)) : QString();
@@ -16461,6 +16538,7 @@ void AbyssTests::receiveWalletGone()
     // The pool's next key, paid: New address gets it, and says it could not make one.
     QString paid;
     {
+        LOCK(fixture.wallet->cs_wallet);
         ReserveDestination peek(fixture.wallet.get());
         CTxDestination dest;
         QVERIFY(peek.GetReservedDestination(dest, /*internal=*/false));
