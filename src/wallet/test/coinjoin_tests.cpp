@@ -1228,6 +1228,13 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_makes_the_next_backup_early, CTransactionBuilde
         std::function<void()> meanwhile{[] {}};
         mutable int made{0};
         mutable std::string last;
+        bool writes{true};
+        struct Batch : public DummyBatch {
+            const bool writes;
+            explicit Batch(bool writes_in) : writes(writes_in) {}
+            bool WriteKey(CDataStream&&, CDataStream&&, bool) override { return writes; }
+        };
+        std::unique_ptr<DatabaseBatch> MakeBatch(bool) override { return std::make_unique<Batch>(writes); }
         bool SupportsAutoBackup() override { return true; }
         std::optional<bool> TryBackup(const std::string& file) const override
         {
@@ -1261,7 +1268,7 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_makes_the_next_backup_early, CTransactionBuilde
         manager.DoAutomaticDenominating(*m_node.chainman, *m_node.connman, *m_node.mempool);
         return log.Logged("CheckAutomaticBackup -- Keys left since latest backup");
     };
-    constexpr int EARLY{COINJOIN_KEYS_THRESHOLD_EARLY};
+    constexpr int EARLY{COINJOIN_KEYS_THRESHOLD_EARLY}, SAVED{EARLY + COINJOIN_KEYS_EARLY_SURPLUS};
     using Answer = FileDatabase::Answer;
 
     const auto [mixing, database] = wallet_with_keys("early", EARLY);
@@ -1276,7 +1283,7 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_makes_the_next_backup_early, CTransactionBuilde
             const int made{database.made};
             mixing->nKeysLeftSinceAutoBackup = keys_left;
             BOOST_CHECK(attempt(*manager, 60));
-            BOOST_CHECK(database.made == made + 1 && mixing->nKeysLeftSinceAutoBackup == EARLY);
+            BOOST_CHECK(database.made == made + 1 && mixing->nKeysLeftSinceAutoBackup == SAVED);
         }
     }
     int made{database.made};
@@ -1284,6 +1291,19 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_makes_the_next_backup_early, CTransactionBuilde
     BOOST_CHECK(!attempt(*manager, 60) && manager->IsMixing() && database.made == made);
     manager->fCreateAutoBackups = true;
     BOOST_CHECK(attempt(*manager, 0) && database.made == ++made);
+
+    // With a key pool hardly above that the next one does not come after every few keys either
+    const auto [above, above_database] = wallet_with_keys("above", EARLY + 1);
+    const auto above_manager{manager_of(above)};
+    BOOST_REQUIRE(above_manager->StartMixing());
+    above->nKeysLeftSinceAutoBackup = EARLY - 1;
+    BOOST_CHECK(attempt(*above_manager, 60) && above_database.made == 1 && above->nKeysLeftSinceAutoBackup == SAVED);
+    for (int used{1}; used <= COINJOIN_KEYS_EARLY_SURPLUS + 1; ++used) {
+        --above->nKeysLeftSinceAutoBackup;
+        BOOST_CHECK(attempt(*above_manager, 60));
+        BOOST_CHECK_EQUAL(above_database.made, used <= COINJOIN_KEYS_EARLY_SURPLUS ? 1 : 2);
+    }
+    gArgs.ForceSetArg("-keypool", ToString(EARLY));
 
     // One that is early has a file of its own, also in the minute of one that was due
     now = (now / 60 + 1) * 60;
@@ -1327,6 +1347,16 @@ BOOST_FIXTURE_TEST_CASE(coinjoin_makes_the_next_backup_early, CTransactionBuilde
     BOOST_CHECK(!attempt(*manager, 60) && nWalletBackups == -1 && mixing->nKeysLeftSinceAutoBackup == EARLY - 1);
     database.answer = Answer::MADE;
     BOOST_CHECK(!attempt(*manager, 60) && database.made == made);
+    // So it is where no key can be saved either, as on a full disk
+    nWalletBackups = 10;
+    const auto [full, full_database] = wallet_with_keys("full", EARLY + 1);
+    const auto full_manager{manager_of(full)};
+    BOOST_REQUIRE(full_manager->StartMixing());
+    full->nKeysLeftSinceAutoBackup = EARLY - 1;
+    full_database.writes = false;
+    full_database.answer = Answer::FAILS;
+    BOOST_CHECK(!attempt(*full_manager, 60) && nWalletBackups == -1 && full->nKeysLeftSinceAutoBackup == EARLY - 1);
+    gArgs.ForceSetArg("-keypool", ToString(EARLY));
 
     // A locked wallet's backup would turn mixing off for all wallets (-2): one that is not due yet is not made.
     nWalletBackups = 10;

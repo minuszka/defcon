@@ -645,6 +645,53 @@ BOOST_AUTO_TEST_CASE(a_rescan_reports_the_block_until_the_transaction_is_saved)
     UnloadTestWallet(std::move(wallet));
 }
 
+// The wallet knows a transaction, as it paid it, and gets the key of one of its outputs later. A scan that cannot save what it finds of it reports the block, and the money counts in the
+// balance, and in what can be mixed, as it does among the coins that can be spent.
+BOOST_AUTO_TEST_CASE(a_scan_that_cannot_save_an_output_counts_it)
+{
+    struct EnableCoinJoin {
+        const bool before{CCoinJoinClientOptions::IsEnabled()};
+        EnableCoinJoin() { CCoinJoinClientOptions::SetEnabled(true); }
+        ~EnableCoinJoin() { CCoinJoinClientOptions::SetEnabled(before); }
+    } enable_coinjoin;
+    CKey later;
+    later.MakeNewKey(true);
+    const CScript own{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    CMutableTransaction payment;
+    payment.vin.emplace_back(COutPoint{m_coinbase_txns[0]->GetHash(), 0});
+    payment.vout.emplace_back(COIN, own); // for this one the wallet has worked out what the transaction adds to the balance before
+    payment.vout.emplace_back(COIN, GetScriptForRawPubKey(later.GetPubKey()));
+    std::vector<unsigned char> signature;
+    BOOST_REQUIRE(coinbaseKey.Sign(SignatureHash(own, payment, 0, SIGHASH_ALL, 0, SigVersion::BASE), signature));
+    signature.push_back(SIGHASH_ALL);
+    payment.vin[0].scriptSig = CScript() << signature;
+    const uint256 block{CreateAndProcessBlock({payment}, own).GetHash()};
+
+    const auto fault = std::make_shared<TxWriteFault>();
+    auto wallet = LoadTestWallet(m_node, fault);
+    SyncWithValidationInterfaceQueue();
+    wallet->m_chain_notifications_handler.reset();
+    AddKey(*wallet, coinbaseKey);
+    {
+        WalletRescanReserver reserver(*wallet);
+        BOOST_REQUIRE(reserver.reserve());
+        const auto scan = [&] { // as importwallet does it
+            return wallet->ScanForWalletTransactions(m_node.chainman->ActiveChain().Genesis()->GetBlockHash(), /*start_height=*/0, {}, reserver, /*fUpdate=*/false);
+        };
+        BOOST_REQUIRE_EQUAL(scan().status, CWallet::ScanResult::SUCCESS);
+        const CAmount balance{wallet->GetBalance().m_mine_trusted}, to_mix{wallet->GetAnonymizableBalance()};
+        BOOST_REQUIRE(to_mix >= COIN);
+        AddKey(*wallet, later);
+        fault->Refuse(payment.GetHash());
+        const auto result{scan()};
+        BOOST_CHECK_EQUAL(result.status, CWallet::ScanResult::FAILURE);
+        BOOST_CHECK_EQUAL(result.last_failed_block, block);
+        BOOST_CHECK_EQUAL(wallet->GetBalance().m_mine_trusted, balance + COIN);
+        BOOST_CHECK_EQUAL(wallet->GetAnonymizableBalance(), to_mix + COIN);
+    }
+    UnloadTestWallet(std::move(wallet));
+}
+
 // importprunedfunds adds one transaction of an old block, which no later start rescans. It fails when the
 // transaction could not be saved, and goes on failing when it is called again while the write still fails.
 BOOST_AUTO_TEST_CASE(importprunedfunds_fails_until_the_transaction_is_saved)

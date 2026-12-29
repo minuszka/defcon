@@ -1070,7 +1070,12 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const CWalletTx::Confirmatio
     // record is missing or stale, and the caller takes what is returned here for "saved".
     if (fInsertedNew || fUpdated || m_unsaved_txs.count(hash) > 0) {
         if (!batch.WriteTx(wtx)) {
-            // Not saved, which the callers on the notification path cannot tell from "not ours".
+            // Not saved, which the callers on the notification path cannot tell from "not ours". Its outputs count by now
+            // all the same, and the coins that it spends do not.
+            wtx.MarkDirty();
+            MarkInputsDirty(wtx.tx);
+            fAnonymizableTallyCached = false;
+            fAnonymizableTallyCachedNonDenom = false;
             TxWriteFailed(hash);
             return nullptr;
         }
@@ -1212,7 +1217,17 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, CWalletTx::Co
         bool fExisted = mapWallet.count(tx.GetHash()) != 0;
         // A transaction whose last write failed goes on to AddToWallet without fUpdate too, to be written
         // again: passed over here, a rescan would report a success that the database does not hold.
-        if (fExisted && !fUpdate && m_unsaved_txs.count(tx.GetHash()) == 0) return false;
+        // So does one that the wallet has in this block, too, with an unspent output of its own that is not among its
+        // coins yet: the key of it was imported since.
+        const auto has_new_output = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+            const CWalletTx& wtx{mapWallet.at(tx.GetHash())};
+            if (!wtx.isConfirmed() || wtx.m_confirm.hashBlock != confirm.hashBlock) return false;
+            for (size_t n{0}; n < tx.vout.size(); ++n) {
+                if (setWalletUTXO.count(COutPoint(tx.GetHash(), n)) == 0 && IsMine(tx.vout[n]) && !IsSpent(tx.GetHash(), n)) return true;
+            }
+            return false;
+        };
+        if (fExisted && !fUpdate && m_unsaved_txs.count(tx.GetHash()) == 0 && !has_new_output()) return false;
         if (fExisted || IsMine(tx) || IsFromMe(tx))
         {
             /* Check if any keys in the wallet keypool that were supposed to be unused

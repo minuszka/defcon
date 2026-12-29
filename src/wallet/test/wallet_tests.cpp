@@ -5,6 +5,7 @@
 #include <wallet/wallet.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <future>
@@ -376,6 +377,151 @@ BOOST_FIXTURE_TEST_CASE(importwallet_rescan, TestChain100Setup)
             BOOST_CHECK_EQUAL(found, expected);
         }
     }
+}
+
+// Transactions that the wallet knows because it paid them, with outputs to keys that it did not have. importwallet brings the keys: from then on an unspent
+// output counts in the balance and can be spent, without another rescan or a restart, and a spent one does not, also if the wallet did not know what spends it.
+BOOST_FIXTURE_TEST_CASE(importwallet_finds_the_outputs_of_known_transactions, TestChain100Setup)
+{
+    std::array<CKey, 4> keys;
+    for (CKey& key : keys) key.MakeNewKey(true);
+    const auto& [a, b, had_before, foreign] = keys;
+    const auto script_of = [](const CKey& key) { return GetScriptForRawPubKey(key.GetPubKey()); };
+    const auto spend = [&](const std::vector<std::pair<COutPoint, const CKey*>>& coins, const std::vector<const CKey*>& to, CAmount value) {
+        CMutableTransaction mtx;
+        for (const auto& [coin, _] : coins) mtx.vin.emplace_back(coin);
+        for (const CKey* key : to) mtx.vout.emplace_back(value, script_of(*key));
+        for (size_t n{0}; n < coins.size(); ++n) {
+            std::vector<unsigned char> signature;
+            BOOST_REQUIRE(coins[n].second->Sign(SignatureHash(script_of(*coins[n].second), mtx, n, SIGHASH_ALL, 0, SigVersion::BASE), signature));
+            signature.push_back(SIGHASH_ALL);
+            mtx.vin[n].scriptSig = CScript() << signature;
+        }
+        return mtx;
+    };
+    const auto mine = [&](const CMutableTransaction& mtx) { CreateAndProcessBlock({mtx}, script_of(coinbaseKey)); };
+    const auto of_the_miner = [&](int n) { return std::make_pair(COutPoint{m_coinbase_txns[n]->GetHash(), 0}, &std::as_const(coinbaseKey)); };
+    int paid{0};
+    const auto pay = [&](const std::vector<const CKey*>& to) {
+        const CMutableTransaction mtx{spend({of_the_miner(paid++)}, to, COIN)};
+        mine(mtx);
+        return mtx.GetHash();
+    };
+    const COutPoint a_kept{pay({&a}), 0}, a_spent{pay({&a}), 0}, b_spent{pay({&b}), 0}, old_key{pay({&had_before}), 0};
+    const uint256 both{pay({&a, &b})}, one_spent{pay({&a, &b})}, with_old_key{pay({&had_before, &a})};
+    mine(spend({{a_spent, &a}}, {&foreign}, COIN / 2));                      // the wallet does not know this one
+    mine(spend({{b_spent, &b}, of_the_miner(paid++)}, {&foreign}, COIN / 2)); // but this one, for its other coin
+    mine(spend({{{one_spent, 1}, &b}}, {&foreign}, COIN / 2));
+
+    const auto add_key = [](CWallet& wallet, const CKey& key) {
+        auto spk_man = wallet.GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet.cs_wallet, spk_man->cs_KeyStore);
+        spk_man->mapKeyMetadata[key.GetPubKey().GetID()].nCreateTime = 1;
+        BOOST_REQUIRE(spk_man->AddKeyPubKey(key, key.GetPubKey()));
+    };
+    const auto make_wallet = [&](const std::vector<CKey>& own) {
+        auto wallet = std::make_shared<CWallet>(m_node.chain.get(), m_node.coinjoin_loader.get(), "", CreateMockWalletDatabase());
+        for (const CKey& key : own) add_key(*wallet, key);
+        LOCK(wallet->cs_wallet);
+        wallet->SetLastBlockProcessed(m_node.chainman->ActiveChain().Height(), m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+        return wallet;
+    };
+    JSONRPCRequest request;
+    request.params.setArray();
+    request.params.push_back(fs::PathToString(gArgs.GetDataDirNet() / "wallet.backup"));
+    {
+        const auto wallet = make_wallet({coinbaseKey, a, b});
+        AddWallet(wallet);
+        ::dumpwallet().HandleRequest(request);
+        RemoveWallet(wallet, std::nullopt);
+    }
+    const auto wallet = make_wallet({coinbaseKey});
+    {
+        WalletRescanReserver reserver(*wallet);
+        BOOST_REQUIRE(reserver.reserve());
+        const auto result = wallet->ScanForWalletTransactions(m_node.chainman->ActiveChain().Genesis()->GetBlockHash(), /*start_height=*/0, /*max_height=*/{}, reserver, /*fUpdate=*/false);
+        BOOST_REQUIRE_EQUAL(result.status, CWallet::ScanResult::SUCCESS);
+    }
+    AddWallet(wallet);
+    add_key(*wallet, had_before); // as importprivkey without a rescan does it in an open wallet
+    std::set<COutPoint> all{a_kept, a_spent, b_spent, old_key};
+    for (const uint256& pair : {both, one_spent, with_old_key}) all.insert({{pair, 0}, {pair, 1}});
+    for (const COutPoint& coin : all) BOOST_REQUIRE(WITH_LOCK(wallet->cs_wallet, return wallet->GetWalletTx(coin.hash) != nullptr));
+    const auto offered = [&] {
+        LOCK(wallet->cs_wallet);
+        std::vector<COutput> coins;
+        wallet->AvailableCoins(coins);
+        std::set<COutPoint> ret;
+        for (const COutput& coin : coins) {
+            if (all.count(coin.GetInputCoin().outpoint) > 0) ret.insert(coin.GetInputCoin().outpoint);
+        }
+        return ret;
+    };
+    BOOST_CHECK(offered().empty());
+    const CAmount balance{wallet->GetBalance().m_mine_trusted};
+    ::importwallet().HandleRequest(request);
+    RemoveWallet(wallet, std::nullopt);
+    const std::set<COutPoint> expected{a_kept, old_key, {both, 0}, {both, 1}, {one_spent, 0}, {with_old_key, 0}, {with_old_key, 1}};
+    BOOST_CHECK(offered() == expected);
+    BOOST_CHECK_EQUAL(wallet->GetBalance().m_mine_trusted, balance + CAmount(expected.size()) * COIN);
+}
+
+// The scan of importwallet comes to a transaction that the wallet has in another block, as after a reorg that it has not been told of yet. It passes over it, as before, also if an
+// output of it is the wallet's own by now: the notification of the new block brings that.
+BOOST_FIXTURE_TEST_CASE(importwallet_leaves_a_transaction_of_another_block, TestChain100Setup)
+{
+    static constexpr int FORK_HEIGHT{100};
+    CKey imported, miner;
+    imported.MakeNewKey(true);
+    miner.MakeNewKey(true);
+    const CScript own{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    CMutableTransaction payment;
+    payment.vin.emplace_back(COutPoint{m_coinbase_txns[0]->GetHash(), 0});
+    payment.vout.emplace_back(COIN, GetScriptForRawPubKey(imported.GetPubKey()));
+    std::vector<unsigned char> signature;
+    BOOST_REQUIRE(coinbaseKey.Sign(SignatureHash(own, payment, 0, SIGHASH_ALL, 0, SigVersion::BASE), signature));
+    signature.push_back(SIGHASH_ALL);
+    payment.vin[0].scriptSig = CScript() << signature;
+    const uint256 fork{WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash())};
+    const CBlock old_block{CreateAndProcessBlock({payment}, own)};
+
+    CWallet wallet(m_node.chain.get(), m_node.coinjoin_loader.get(), "", CreateDummyWalletDatabase());
+    {
+        LOCK2(wallet.cs_wallet, ::cs_main);
+        wallet.SetLastBlockProcessed(FORK_HEIGHT + 1, old_block.GetHash());
+    }
+    AddKey(wallet, coinbaseKey);
+    const auto scan = [&](const uint256& from, int height) {
+        WalletRescanReserver reserver(wallet);
+        BOOST_REQUIRE(reserver.reserve());
+        return wallet.ScanForWalletTransactions(from, height, /*max_height=*/{}, reserver, /*fUpdate=*/false);
+    };
+    const auto is_in = [&](const CBlock& block) {
+        LOCK(wallet.cs_wallet);
+        const CWalletTx* const wtx{wallet.GetWalletTx(payment.GetHash())};
+        return wtx != nullptr && wtx->m_confirm.hashBlock == block.GetHash();
+    };
+    const auto counts = [&] {
+        LOCK(wallet.cs_wallet);
+        std::vector<COutput> coins;
+        wallet.AvailableCoins(coins);
+        return std::any_of(coins.begin(), coins.end(), [&](const COutput& coin) { return coin.tx->GetHash() == payment.GetHash(); });
+    };
+    // from the first block, as the wallet has to know the coin that is spent
+    BOOST_REQUIRE_EQUAL(scan(WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Genesis()->GetBlockHash()), 0).status, CWallet::ScanResult::SUCCESS);
+    BOOST_REQUIRE(is_in(old_block) && !counts());
+    AddKey(wallet, imported);
+
+    BlockValidationState state;
+    BOOST_REQUIRE(m_node.chainman->ActiveChainstate().InvalidateBlock(state, WITH_LOCK(::cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(old_block.GetHash()))));
+    const CBlock new_block{CreateAndProcessBlock({payment}, GetScriptForRawPubKey(miner.GetPubKey()))};
+    const auto result{scan(fork, FORK_HEIGHT)};
+    BOOST_CHECK_EQUAL(result.status, CWallet::ScanResult::SUCCESS);
+    BOOST_CHECK(result.last_scanned_block == new_block.GetHash());
+    BOOST_CHECK(is_in(old_block) && !counts());
+    wallet.blockDisconnected(old_block, FORK_HEIGHT + 1);
+    wallet.blockConnected(new_block, FORK_HEIGHT + 1);
+    BOOST_CHECK(is_in(new_block) && counts());
 }
 
 #ifdef USE_BDB

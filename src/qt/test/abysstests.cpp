@@ -56,6 +56,7 @@
 #include <qt/rpcconsole.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/signverifymessagedialog.h>
+#include <qt/splashscreen.h>
 #include <qt/utilitydialog.h>
 #include <qt/walletmodel.h>
 #include <qt/walletframe.h>
@@ -3456,6 +3457,78 @@ void AbyssTests::feeOutOfTheWholeBalance()
     }
 }
 
+void AbyssTests::feeOutOfWhatOthersLeave()
+{
+    // The second of two recipients gets all that the first one leaves, with the fee out of it. If the first one gets another amount then, or is removed, it is not all of the money any more:
+    // the fee is added again, and the amount stays. What the user checks stays.
+    RestoreAppearance restore;
+    for (const char* theme : {"Abyss", "Light"}) {
+        Theme(theme);
+        WalletFixture fixture(m_node);
+        // A payment of 5, ten blocks deep (its input is made up)
+        const QString own = fixture.model->getAddressTableModel()->addRow(AddressTableModel::Receive, "", "");
+        const CBlockIndex* tip = WITH_LOCK(::cs_main, return fixture.chain.m_node.chainman->ActiveChain().Tip());
+        const CBlockIndex* deep = tip->GetAncestor(tip->nHeight - 10);
+        WITH_LOCK(fixture.wallet->cs_wallet, fixture.wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
+        CMutableTransaction fund;
+        fund.vin.emplace_back(COutPoint(uint256S("0700000000000000000000000000000000000000000000000000000000000000"), 0));
+        fund.vout.emplace_back(5 * COIN, GetScriptForDestination(DecodeDestination(own.toStdString())));
+        QVERIFY(fixture.wallet->AddToWallet(MakeTransactionRef(std::move(fund)), CWalletTx::Confirmation(CWalletTx::CONFIRMED, deep->nHeight, deep->GetBlockHash(), 1)));
+        SendCoinsDialog send;
+        send.setClientModel(fixture.client.get());
+        send.setModel(fixture.model.get());
+        send.resize(1026, 850);
+        send.show(); Settle();
+        const auto entries = [&send] {
+            QList<SendCoinsEntry*> ret;
+            for (auto* one : send.findChildren<SendCoinsEntry*>()) if (one->isVisible()) ret << one;
+            return ret;
+        };
+        const auto box = [](SendCoinsEntry* entry) { return entry->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount"); };
+        const auto use_all = [](SendCoinsEntry* entry) { entry->findChild<QPushButton*>("useAvailableBalanceButton")->click(); };
+        auto* first = entries().at(0);
+        first->setAmount(COIN);
+        send.findChild<QPushButton*>("addButton")->click(); Settle();
+        QCOMPARE(entries().size(), 2);
+        auto* second = entries().at(1);
+        QVERIFY(first != second);
+        use_all(second);
+        QVERIFY(second->amount() == 4 * COIN && box(second)->isChecked() && !box(first)->isChecked());
+        // Another recipient without an amount changes nothing, nor does the unit
+        send.findChild<QPushButton*>("addButton")->click(); Settle();
+        QVERIFY(entries().size() == 3 && box(second)->isChecked());
+        fixture.options->setDisplayUnit(int{BitcoinUnits::mDASH});
+        QVERIFY(second->amount() == 4 * COIN && box(second)->isChecked());
+        fixture.options->setDisplayUnit(int{BitcoinUnits::DASH});
+        first->setAmount(COIN / 2);
+        QVERIFY(second->amount() == 4 * COIN && !box(second)->isChecked());
+        use_all(second);
+        QVERIFY(second->amount() == 9 * COIN / 2 && box(second)->isChecked());
+        first->findChild<QToolButton*>("deleteButton")->click(); Settle();
+        QVERIFY(second->amount() == 9 * COIN / 2 && !box(second)->isChecked());
+        // By hand it stays as it was put
+        auto* third = entries().last();
+        QVERIFY(third != second);
+        box(second)->click();
+        third->setAmount(COIN / 2);
+        QVERIFY(box(second)->isChecked());
+        use_all(second);
+        third->setAmount(COIN);
+        QVERIFY(second->amount() == 9 * COIN / 2 && box(second)->isChecked());
+        // The largest amount for so many others that their sum does not fit into a CAmount: once is enough
+        if (std::string(theme) == "Abyss") continue;
+        box(second)->click();
+        use_all(second);
+        QVERIFY(second->amount() == 4 * COIN && box(second)->isChecked());
+        constexpr int many{190};
+        static_assert(std::numeric_limits<CAmount>::max() / MAX_MONEY < many);
+        for (int n{0}; n < many; ++n) send.addEntry()->setAmount(MAX_MONEY);
+        QVERIFY(second->amount() == 4 * COIN && !box(second)->isChecked());
+        use_all(second);
+        QCOMPARE(second->amount(), CAmount{0});
+    }
+}
+
 void AbyssTests::sendAmountRow()
 {
     // U17, 2: in Abyss the recipient card's "Use available balance" button
@@ -3643,6 +3716,17 @@ void AbyssTests::sendRecommendedFee()
         QVERIFY2(pays(classic_paid, send.m_current_transaction->getWtx(), custom, classic_target),
                  qPrintable(QString("paid %1 for %2 bytes").arg(classic_paid).arg(classic_size)));
         QVERIFY2(classic_question.contains(BitcoinUnits::formatHtmlWithUnit(unit, classic_paid)), qPrintable(classic_question));
+        // Of an amount this small the fee is a large part, and the question says how large.
+        QVERIFY2(!classic_question.contains("of the amount being sent"), qPrintable(classic_question));
+        entry->setValue(SendCoinsRecipient(payee, QString(), 2000, QString()));
+        QString small_question;
+        QVERIFY(prepare(small_question));
+        const CAmount small_paid = send.m_current_transaction->getTransactionFee();
+        QVERIFY2(small_paid > 200, qPrintable(QString::number(small_paid)));
+        QVERIFY2(small_question.contains(QString("The fee is %1% of the amount being sent.").arg(QString::number(100.0 * small_paid / 2000, 'f', 2))), qPrintable(small_question));
+        entry->setValue(SendCoinsRecipient(payee, QString(), COIN, QString()));
+        QVERIFY(QMetaObject::invokeMethod(&send, "coinControlUpdateLabels"));
+        Settle();
 
         Theme("Abyss"); Settle();
         QVERIFY(!fee->isVisible());
@@ -4057,10 +4141,78 @@ void AbyssTests::keptChangeAddress()
         QCOMPARE(page->findChild<QLineEdit*>("lineEditCoinControlChange")->text(), before);
     }
     ordinary->findChild<QLineEdit*>("lineEditCoinControlChange")->setText(after);
+    const QString key{"sCustomChangeAddress_" + QString::fromLatin1(fixture.model->getWalletName().toUtf8().toHex())};
+    const auto forget = interfaces::MakeHandler([key] { QSettings().remove(key); });
     ordinary.reset();
-    QCOMPARE(settings.value("sCustomChangeAddress").toString(), after);
+    QCOMPARE(settings.value(key).toString(), after);
     mixed.reset();
-    QCOMPARE(settings.value("sCustomChangeAddress").toString(), after);
+    QCOMPARE(settings.value(key).toString(), after);
+    QCOMPARE(settings.value("sCustomChangeAddress").toString(), before); // for an older version
+    // Set back while its settings are still here
+    QVERIFY(fixture.options->setData(fixture.options->index(OptionsModel::KeepChangeAddress, 0), false));
+}
+
+// Of two open wallets each keeps the change address that was set on its own page, whichever closes last. One that has none kept yet starts with the one that an older version kept for all.
+void AbyssTests::keptChangeAddressOfEachWallet()
+{
+    RestoreAppearance restore;
+    Theme("Abyss");
+    WalletFixture fixture(m_node, /*dummy_database=*/true);
+    NodeContext& node = fixture.chain.m_node;
+    auto other = std::make_shared<CWallet>(node.chain.get(), node.coinjoin_loader.get(), "a/b", CreateDummyWalletDatabase());
+    AddWallet(other);
+    const auto gone = interfaces::MakeHandler([&other] { RemoveWallet(other, std::nullopt); });
+    WalletModel other_model(interfaces::MakeWallet(other), *fixture.client);
+    QSettings settings;
+    const auto key_of = [](const WalletModel& model) -> QString { return "sCustomChangeAddress_" + QString::fromLatin1(model.getWalletName().toUtf8().toHex()); };
+    const QString key{key_of(*fixture.model)}, other_key{key_of(other_model)};
+    QVERIFY(key != other_key && !other_key.contains('/'));
+    const auto put_back = interfaces::MakeHandler([key, other_key, change = settings.value("sCustomChangeAddress"), keep = settings.value("fKeepChangeAddress")] {
+        for (const auto& [name, value] : {std::make_pair(QString("sCustomChangeAddress"), change), std::make_pair(QString("fKeepChangeAddress"), keep)}) {
+            if (value.isValid()) QSettings().setValue(name, value); else QSettings().remove(name);
+        }
+        for (const QString& name : {key, other_key}) QSettings().remove(name);
+    });
+    const auto address = [](CWallet& wallet) { // of the wallet: the page asks about another one
+        CKey own;
+        own.MakeNewKey(true);
+        LegacyScriptPubKeyMan* spk_man = wallet.GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet.cs_wallet, spk_man->cs_KeyStore);
+        assert(spk_man->AddKeyPubKey(own, own.GetPubKey()));
+        return QString::fromStdString(EncodeDestination(PKHash(own.GetPubKey())));
+    };
+    const auto field = [](SendCoinsDialog& page) { return page.findChild<QLineEdit*>("lineEditCoinControlChange"); };
+    QVERIFY(fixture.options->setData(fixture.options->index(OptionsModel::KeepChangeAddress, 0), true));
+    settings.remove("sCustomChangeAddress");
+    for (const bool first_closes_first : {true, false}) {
+        for (const QString& name : {key, other_key}) settings.remove(name);
+        const QString its{address(*fixture.wallet)};
+        auto page = std::make_unique<SendCoinsDialog>();
+        auto other_page = std::make_unique<SendCoinsDialog>();
+        page->setModel(fixture.model.get());
+        other_page->setModel(&other_model);
+        field(*page)->setText(its);
+        if (first_closes_first) page.reset();
+        other_page.reset();
+        page.reset();
+        SendCoinsDialog again, other_again;
+        again.setModel(fixture.model.get());
+        other_again.setModel(&other_model);
+        QCOMPARE(field(again)->text(), its);
+        QCOMPARE(field(other_again)->text(), QString());
+    }
+    // What an older version kept, for a wallet that has none of its own
+    const QString old{address(*fixture.wallet)};
+    settings.remove(key);
+    settings.setValue("sCustomChangeAddress", old);
+    {
+        SendCoinsDialog page, other_page;
+        page.setModel(fixture.model.get());
+        other_page.setModel(&other_model); // this one was left without an address above
+        QCOMPARE(field(page)->text(), old);
+        QCOMPARE(field(other_page)->text(), QString());
+    }
+    QCOMPARE(settings.value(key).toString(), old);
     // Set back while its settings are still here
     QVERIFY(fixture.options->setData(fixture.options->index(OptionsModel::KeepChangeAddress, 0), false));
 }
@@ -10008,6 +10160,7 @@ void AbyssTests::stakingCard()
         if (QString(which.name) == "depth") {
             QVERIFY2(!detail->text().contains("mature") && detail->text().contains("None of the coins"), qPrintable(detail->text()));
             QVERIFY2(detail->toolTip().contains("collateral") && detail->toolTip().contains("a CoinJoin amount"), qPrintable(detail->toolTip()));
+            QVERIFY2(detail->toolTip().contains("at an address that you keep out of staking"), qPrintable(detail->toolTip()));
         }
         // Staking that is off for the whole node, and a thread that is down: the line says
         // what is the matter and what to do, in the user's words; the option's name and
@@ -14136,6 +14289,62 @@ void SetSessionStateForTest(CCoinJoinClientManager& clientman, PoolState state, 
     clientman.deqSessions.at(0).SetState(state);
     clientman.deqSessions.at(0).nSessionID = session_id;
     clientman.deqSessions.at(0).mixingMasternode = masternode;
+}
+
+// A line of the start window's message that is wider than the window, as the longest one is in many translations, was cut at both sides. All of it is seen now, if it fits in letters of 8
+// points, and the message does not get higher, to where the logo is. One that fits stays as it was.
+void AbyssTests::startWindowMessageFits()
+{
+    if (!GUIUtil::fontsLoaded()) QSKIP("Text positions require a font-capable platform; run minimal:enable_fonts");
+    std::unique_ptr<const NetworkStyle> style(NetworkStyle::instantiate(Params().NetworkIDString()));
+    SplashScreen window(style.get());
+    const QString title{"Verifying blocks…"};
+    const auto shown = [&](const QString& line) { // in the middle of the message
+        window.showMessage(title + "\n" + line + "\n12%", Qt::AlignBottom | Qt::AlignHCenter, QColor(255, 0, 0));
+        return window.grab().toImage();
+    };
+    window.showMessage("", Qt::AlignBottom | Qt::AlignHCenter, QColor(255, 0, 0));
+    const QImage empty{window.grab().toImage()};
+    const auto place = [&](const QImage& image) { // of what the message changes
+        QRect rect;
+        for (int y{0}; y < image.height(); ++y) {
+            for (int x{0}; x < image.width(); ++x) {
+                if (image.pixel(x, y) != empty.pixel(x, y)) rect |= QRect(x, y, 1, 1);
+            }
+        }
+        return rect;
+    };
+    QFont font{GUIUtil::getFontNormal()};
+    const auto width = [&](const QString& text, int points) {
+        font.setPointSize(points);
+        return GUIUtil::TextWidth(QFontMetrics{font}, text);
+    };
+    const int room{window.width() - 10};
+    const QRect fits{place(shown("(press q)"))};
+    QVERIFY(fits.width() > width(title, 14) * empty.devicePixelRatio() * 0.96); // in letters of 14 points
+
+    // One of these letters in place of the other moves nothing, so that it makes a difference only where it is seen
+    const QStringList pairs{"38", "nu", "bd", "pq"};
+    const auto pair{std::find_if(pairs.begin(), pairs.end(), [&](const QString& letters) {
+        for (int points{8}; points <= 14; ++points) {
+            if (width(letters.left(1), points) != width(letters.right(1), points)) return false;
+        }
+        return true;
+    })};
+    if (pair == pairs.end()) QSKIP("No two of these letters are of one width in this font");
+    const QString one{pair->left(1)}, other{pair->right(1)};
+    QString made{"(press q"}; // a line that is too wide for sure, and fits in the smallest letters
+    while (width(made, 14) <= window.width()) made += " later";
+    for (const QString& line : {made, QString("(press q to shutdown and continue later)"), QString("(zum Herunterfahren q drücken und später fortführen)"),
+                                QString("(a q megnyomásával leállíthatja, és később folytathatja)"), QString("(stlačením q ukončíte aplikáciu a môžete pokračovať neskôr)"),
+                                QString("(натисніть q, щоб завершити роботу та продовжити пізніше)")}) {
+        const QString marked{one + " " + line + " " + one};
+        const QImage image{shown(marked)};
+        QVERIFY2(place(image).top() >= fits.top(), qPrintable(line));
+        if (line != made && width(marked, 8) > room) continue; // on a display with large letters
+        QVERIFY2(image != shown(other + " " + line + " " + one), qPrintable(line));
+        QVERIFY2(image != shown(one + " " + line + " " + other), qPrintable(line));
+    }
 }
 
 void AbyssTests::coinJoinDoneMessage()

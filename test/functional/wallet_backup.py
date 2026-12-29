@@ -244,12 +244,9 @@ class WalletBackupTest(BitcoinTestFramework):
 
             self.sync_blocks()
 
-            # importwallet has found the rest of the transactions. It passes over those that the wallet had already, by the key
-            # that init_three() gave it, and one of these can pay to an imported key, too: that shows after a rescan.
+            # importwallet has found the rest of the transactions, and what those that the wallet had already, by the key that
+            # init_three() gave it, pay to an imported key.
             assert_equal([self.nodes[i].getwalletinfo()["txcount"] for i in range(3)], txcounts)
-            for i in range(3):
-                self.nodes[i].rescanblockchain()
-
             assert_equal(self.nodes[0].getbalance(), balance0)
             assert_equal(self.nodes[1].getbalance(), balance1)
             assert_equal(self.nodes[2].getbalance(), balance2)

@@ -284,9 +284,12 @@ void SendCoinsDialog::setModel(WalletModel *_model)
         fKeepChangeAddress = _model->getOptionsModel()->getKeepChangeAddress();
 
         QSettings settings;
-        if (fKeepChangeAddress && settings.contains("sCustomChangeAddress")) {
+        // The name is encoded, as QSettings takes a '/' in it for a group. Older versions kept one address for all wallets.
+        m_change_address_key = "sCustomChangeAddress_" + QString::fromLatin1(_model->getWalletName().toUtf8().toHex());
+        const QVariant kept_address = settings.value(m_change_address_key, settings.value("sCustomChangeAddress"));
+        if (fKeepChangeAddress && kept_address.isValid()) {
             ui->checkBoxCoinControlChange->setChecked(true);
-            ui->lineEditCoinControlChange->setText(settings.value("sCustomChangeAddress").toString());
+            ui->lineEditCoinControlChange->setText(kept_address.toString());
             coinControlChangeEdited(ui->lineEditCoinControlChange->text());
         }
 
@@ -336,8 +339,8 @@ SendCoinsDialog::~SendCoinsDialog()
 {
     QSettings settings;
     // The page for mixed coins, whose payments have no such change, was filled with the address that was kept at its start, and goes last: it would put that one back.
-    if (fKeepChangeAddress && !m_coin_control->IsUsingCoinJoin()) {
-        settings.setValue("sCustomChangeAddress", ui->lineEditCoinControlChange->text());
+    if (fKeepChangeAddress && !m_change_address_key.isEmpty() && !m_coin_control->IsUsingCoinJoin()) {
+        settings.setValue(m_change_address_key, ui->lineEditCoinControlChange->text());
     }
     settings.setValue("fFeeSectionMinimized", fFeeMinimized);
     settings.setValue("nFeeRadio", ui->groupFee->checkedId());
@@ -568,6 +571,14 @@ bool SendCoinsDialog::send(const QList<SendCoinsRecipient>& recipients, QString&
             question_string.append(QString("<br /><span style='font-size:10pt; font-weight:normal;'>%1</span>")
                 .arg(tr("(%1 transactions have higher fees usually due to no change output being allowed)").arg(strCoinJoinName)));
         }
+
+        // Where the coins give no change, the fee of a small payment can be more than the payment.
+        const CAmount paid{m_current_transaction->getTotalTransactionAmount()};
+        if (paid > 0 && txFee > paid / 10) {
+            question_string.append(QString("<br /><span style='font-weight:normal; %1'>%2</span>")
+                .arg(GUIUtil::getThemedStyleQString(GUIUtil::ThemedStyle::TS_WARNING))
+                .arg(tr("The fee is %1% of the amount being sent.").arg(QString::number(100.0 * txFee / paid, 'f', 2)))); // as the multisig window says it
+        }
     }
 
     // Show some additioinal information
@@ -781,6 +792,7 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     ui->entries->addWidget(entry);
     connect(entry, &SendCoinsEntry::removeEntry, this, &SendCoinsDialog::removeEntry);
     connect(entry, &SendCoinsEntry::useAvailableBalance, this, &SendCoinsDialog::useAvailableBalance);
+    connect(entry, &SendCoinsEntry::payAmountChanged, this, &SendCoinsDialog::updateOthersAmounts);
     connect(entry, &SendCoinsEntry::payAmountChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
     connect(entry, &SendCoinsEntry::payAmountChanged, this, &SendCoinsDialog::updatePaymentSummary);
     connect(entry, &SendCoinsEntry::subtractFeeFromAmountChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
@@ -1369,7 +1381,27 @@ void SendCoinsDialog::removeEntry(SendCoinsEntry* entry)
 
     entry->deleteLater();
 
+    updateOthersAmounts();
     updateTabsAndLabels();
+}
+
+CAmount SendCoinsDialog::othersAmount(const SendCoinsEntry* entry) const
+{
+    CAmount sum{0};
+    for (int i = 0; i < ui->entries->count(); ++i) {
+        const auto* other = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
+        // More than MAX_MONEY there is not, and the sum of many such amounts would not fit.
+        if (other && !other->isHidden() && other != entry) sum = std::min(sum + other->amount(), MAX_MONEY);
+    }
+    return sum;
+}
+
+void SendCoinsDialog::updateOthersAmounts()
+{
+    for (int i = 0; i < ui->entries->count(); ++i) {
+        auto* entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
+        if (entry && !entry->isHidden() && entry->hasWholeBalance()) entry->setOthersAmount(othersAmount(entry));
+    }
 }
 
 QWidget *SendCoinsDialog::setupTabChain(QWidget *prev)
@@ -1607,16 +1639,11 @@ void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
     m_coin_control->fAllowWatchOnly = model->wallet().privateKeysDisabled();
 
     // Calculate available amount to send.
-    CAmount amount = model->wallet().getAvailableBalance(*m_coin_control);
-    for (int i = 0; i < ui->entries->count(); ++i) {
-        SendCoinsEntry* e = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
-        if (e && !e->isHidden() && e != entry) {
-            amount -= e->getValue().amount;
-        }
-    }
+    const CAmount others = othersAmount(entry);
+    const CAmount amount = model->wallet().getAvailableBalance(*m_coin_control) - others;
 
     if (amount > 0) {
-      entry->setWholeBalance(amount);
+      entry->setWholeBalance(amount, others);
     } else {
       entry->setAmount(0);
     }

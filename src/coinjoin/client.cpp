@@ -1017,6 +1017,11 @@ bool CCoinJoinClientManager::CheckAutomaticBackup()
         // enough of them, and so will the later ones, unless the key pool is set to be smaller. This makes it with the GUI, too, which asks the
         // user when few are left. While the database is in use, by a rescan for example, mixing goes on, but for such transactions.
         m_saved_keys_only = true;
+        try {
+            m_wallet->TopUpKeyPool(COINJOIN_KEYS_THRESHOLD_EARLY + COINJOIN_KEYS_EARLY_SURPLUS);
+        } catch (const std::runtime_error& e) { // a key could not be saved, as on a full disk: the backup is tried all the same
+            m_wallet->WalletLogPrintf("CCoinJoinClientManager::CheckAutomaticBackup -- WARNING! The key pool was not filled up: %s\n", e.what());
+        }
         bilingual_str error;
         std::vector<bilingual_str> warnings;
         bool in_use{false};

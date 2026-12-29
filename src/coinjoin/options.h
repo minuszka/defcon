@@ -53,6 +53,9 @@ static constexpr int COINJOIN_KEYS_THRESHOLD_STOP = 50;
 // Make the next automatic backup already when fewer keys than this are left. One transaction that makes denominations takes up to
 // COINJOIN_DENOM_OUTPUTS_THRESHOLD of them and a pass more, and with the mixes of all sessions meanwhile COINJOIN_KEYS_THRESHOLD_WARNING remain.
 static constexpr int COINJOIN_KEYS_THRESHOLD_EARLY = COINJOIN_DENOM_OUTPUTS_THRESHOLD + 250;
+// That backup has at least so many more than that. With a key pool (-keypool) hardly above it the next one would come after every few keys, and as only
+// the last backups are kept, the older ones would soon be gone.
+static constexpr int COINJOIN_KEYS_EARLY_SURPLUS = 50;
 // Pseudorandomly mix up to this many times in addition to base round count
 static constexpr int COINJOIN_RANDOM_ROUNDS = 3;
 
