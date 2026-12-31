@@ -16045,7 +16045,7 @@ void AbyssTests::coinJoinGoalOnCard()
             }
         }
     } put_back{m_node};
-    for (const char* key : {"nCoinJoinAmount", "fCoinJoinAmountSet", "hasMixed"}) put_back.settings[key] = QSettings().value(key);
+    for (const char* key : {"nCoinJoinAmount", "fCoinJoinAmountSet", "fCoinJoinAmountRead", "hasMixed"}) put_back.settings[key] = QSettings().value(key);
     auto& options = m_node.coinJoinOptions();
     options.setEnabled(true);
     QSettings().setValue("hasMixed", "hasMixed"); // no words on the first start

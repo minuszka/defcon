@@ -442,7 +442,8 @@ void CoinJoinUiTests::savedTargetKept()
     QCOMPARE(apart.value, 1000);
     QVERIFY2(apart.running.endsWith("\n" + OptionsDialog::tr("Target balance") + ": " + OptionsDialog::tr("Automatic")), qPrintable(apart.running));
     // A start of the program with the default that an older version saved
-    QSettings().remove("fCoinJoinAmountSet");
+    const auto unread = [] { for (const char* mark : {"fCoinJoinAmountSet", "fCoinJoinAmountRead"}) QSettings().remove(mark); };
+    unread();
     gArgs.LockSettings([](util::Settings& s) { s.forced_settings.erase("coinjoinamount"); });
     OptionsButStartup started;
     started.setNode(m_node);
@@ -485,7 +486,7 @@ void CoinJoinUiTests::savedTargetKept()
     }
     // The automatic one chosen on the page while it was only the saved default: it is a choice from then on
     QSettings().setValue("nCoinJoinAmount", 1000);
-    QSettings().remove("fCoinJoinAmountSet");
+    unread();
     QCOMPARE(start(off, "1000"), 1000);
     QVERIFY(unmarked());
     options.saveCoinJoinAmount(AUTOMATIC_COINJOIN_AMOUNT);
@@ -493,12 +494,16 @@ void CoinJoinUiTests::savedTargetKept()
     QCOMPARE(start(on), AUTOMATIC_COINJOIN_AMOUNT);
     // An older version in between, which knows no automatic target and no mark: it reads 1000, by itself writes nothing, and saves what the user sets as a number.
     const auto older = [](int amount) { QSettings().setValue("nCoinJoinAmount", amount); };
+    const auto older_reads = [] {
+        const QVariant value{QSettings().value("nCoinJoinAmount")};
+        gArgs.LockSettings([&](util::Settings& s) { s.forced_settings["coinjoinamount"] = value.toString().toStdString(); });
+        const int64_t read{gArgs.GetArg("-coinjoinamount", int64_t{-1})};
+        return value.toInt() == read ? read : int64_t{-1}; // its options show the one, its wallets take the other
+    };
     for (const UniValue& by_itself : {off, on}) {
         options.saveCoinJoinAmount(AUTOMATIC_COINJOIN_AMOUNT);
         QCOMPARE(start(by_itself), AUTOMATIC_COINJOIN_AMOUNT);
-        const std::string read{QSettings().value("nCoinJoinAmount").toString().toStdString()};
-        gArgs.LockSettings([&](util::Settings& s) { s.forced_settings["coinjoinamount"] = read; });
-        QCOMPARE(gArgs.GetArg("-coinjoinamount", int64_t{-1}), int64_t{1000});
+        QCOMPARE(older_reads(), int64_t{1000});
         QVERIFY(QSettings().value("nCoinJoinAmount") != QVariant{1000}); // so it saves the number that its options show when the user closes them with OK
         older(5000);
         QCOMPARE(start(by_itself), 5000);
@@ -510,9 +515,35 @@ void CoinJoinUiTests::savedTargetKept()
         submit(8000);
         older(1000);
         QCOMPARE(start(by_itself), 1000);
+        // The same where the user has chosen none in this version, which has only read what the older one had saved, the default or another target: whether it
+        // starts between the two that the user sets there, or not
+        for (const int first : {1000, 5000}) {
+            for (const bool between : {false, true}) {
+                unread();
+                older(first);
+                for (int starts = 0; starts < 2; ++starts) QCOMPARE(start(off), first == 1000 ? AUTOMATIC_COINJOIN_AMOUNT : first);
+                QCOMPARE(older_reads(), int64_t{first});
+                older(8000);
+                if (between) QCOMPARE(start(by_itself), 8000);
+                older(1000);
+                QCOMPARE(start(by_itself), 1000);
+                QVERIFY(!unmarked()); // so it holds for a test version from before this one, too, which knows no other mark
+                QCOMPARE(submit(std::nullopt).value, 1000);
+                QCOMPARE(start(by_itself), 1000);
+            }
+        }
+        // The default that no one has chosen: the older version would save it as a number, as above. Such a test version, with -coinjoinautostart, marks it as set and
+        // leaves what was saved, as this one does.
+        unread();
+        older(1000);
+        QCOMPARE(start(off), AUTOMATIC_COINJOIN_AMOUNT);
+        QVERIFY(QSettings().value("nCoinJoinAmount") != QVariant{1000});
+        QSettings().setValue("fCoinJoinAmountSet", true);
+        QCOMPARE(start(by_itself), 1000);
     }
     // Where nobody has started mixing by itself, the first start of a new user has the automatic one, and with it 1000
-    for (const char* name : {"nCoinJoinAmount", "fCoinJoinAmountSet"}) QSettings().remove(name);
+    QSettings().remove("nCoinJoinAmount");
+    unread();
     QCOMPARE(start(on), 1000);
     gArgs.LockSettings([](util::Settings& s) { s.forced_settings.erase("coinjoinautostart"); });
     // Negated, it is listed as that: listed as 0 it would read as the automatic target.
