@@ -1,0 +1,40 @@
+# For the temporary test branch only, never for a change that is to be merged: builds one change and runs the tests it names.
+name: Spot
+on:
+  push:
+    branches: ['try/k1-spot-*']
+permissions:
+  contents: read
+concurrency:
+  group: spot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  spot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the build tools
+        timeout-minutes: 20
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ autoconf automake libtool pkg-config bsdmainutils \
+            libevent-dev libgmp-dev libboost-dev libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-test-dev \
+            libdb5.3++-dev libsqlite3-dev libzmq3-dev libminiupnpc-dev python3-zmq python3-pip python3-dev \
+            qtbase5-dev qttools5-dev qttools5-dev-tools libqt5svg5-dev libqrencode-dev fonts-dejavu-core
+          git clone -q -c advice.detachedHead=false --depth 1 --no-tags --branch=1.4.0 https://github.com/dashpay/dash_hash "$RUNNER_TEMP/dash_hash"
+          sudo python3 -m pip install -q --break-system-packages "$RUNNER_TEMP/dash_hash" jinja2 multiprocess
+      - name: Build
+        run: ci/dash/trial_spot.sh build
+      - name: Run
+        run: ci/dash/trial_spot.sh run
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: spot
+          path: ${{ runner.temp }}/spot
+          retention-days: 14
