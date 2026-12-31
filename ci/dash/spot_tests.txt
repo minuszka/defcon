@@ -1,0 +1,2 @@
+window AbyssTests
+window CoinJoinUiTests
