@@ -1,0 +1,12 @@
+# The image that the releases are built in (Ubuntu 20.04, for systems from glibc 2.31 on), without the parts for macOS.
+FROM ubuntu:20.04
+ENV DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf automake autotools-dev bison build-essential bsdmainutils \
+    ca-certificates cmake curl file g++-multilib g++-mingw-w64-x86-64 \
+    git gnupg libtool make mingw-w64-x86-64-dev patch pkg-config \
+    python3 software-properties-common unzip wget xz-utils zip zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix \
+    && update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+WORKDIR /work/source

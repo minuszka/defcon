@@ -1,0 +1,129 @@
+# For the temporary test branch only, never for a change that is to be merged: the programs for the test network, made as the releases are made (Ubuntu 20.04, the depends system), and tried.
+name: Test network build
+on:
+  push:
+    branches: ['try/k1-devnet']
+permissions:
+  contents: read
+concurrency:
+  group: devnet-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CODE_TREE: '55c9bd7b791742fcee9650a75b2ad8fc8ad18ebf'
+  CODE_COMMIT: 'not merged yet: bbcdfced with the last two changes'
+  OLD_LINUX_SHA256: 5e28f08fc34e2e2b7a0e6f61ae0a23301e5eb3f68bea5da265f8174d72adca15
+  OLD_WINDOWS_SHA256: b11ceabad0394f3433df861fe39bb60c7d7eec71532d8ab5fa2d12db6b72fb56
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Take the source of the named tree
+        run: ci/dash/trial_devnet.sh source "$CODE_TREE"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/d/cache
+          key: devnet-depends-${{ matrix.platform }}-${{ hashFiles('depends/**', 'ci/dash/Dockerfile.devnet') }}
+      - name: Make the build image
+        run: ci/dash/trial_devnet.sh image
+      - name: Build
+        run: ci/dash/trial_devnet.sh build ${{ matrix.platform }}
+      - name: Keep the programs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: raw-${{ matrix.platform }}
+          path: ${{ runner.temp }}/d/${{ matrix.platform }}/out
+          retention-days: 90
+          if-no-files-found: error
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: raw-*
+          path: ${{ runner.temp }}/raw
+      - name: Package, and compare with the released v23.1.1
+        run: ci/dash/trial_devnet.sh package "$CODE_TREE"
+      - name: Try it on Debian 13 and Ubuntu 20.04
+        run: |
+          for system in debian:13 ubuntu:20.04; do docker run --rm --network none -v "$RUNNER_TEMP/package:/package:ro" -v "$PWD/ci/dash/trial_devnet_smoke.sh:/smoke.sh:ro" "$system" bash /smoke.sh; done
+      - name: Upload the package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+          retention-days: 90
+          if-no-files-found: error
+  together:
+    name: with the released program ${{ matrix.shard }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - name: Prepare
+        run: ci/dash/trial_devnet.sh tests
+      - name: Run
+        run: python3 -u ci/dash/trial_mixed_all.py "$RUNNER_TEMP/mixed" "$PWD/old/src/defcond" all ${{ matrix.shard }} 10
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: together-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mixed
+          retention-days: 14
+  sixty:
+    name: ${{ matrix.test }} ${{ matrix.programs }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [feature_llmq_q60_dkg, feature_llmq_q60_switchover]
+        programs: [odd_old, even_old]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - name: Prepare
+        run: ci/dash/trial_devnet.sh tests
+      - name: Run
+        run: |
+          python3 -u ci/dash/trial_mixed_all.py "$RUNNER_TEMP/mixed" "$PWD/old/src/defcond" one "${{ matrix.test }}.py --timeout-factor=10" ${{ matrix.programs }}
+          cat "$RUNNER_TEMP"/mixed/*.timings.txt
+          grep -a -E 'INFO|ERROR|Error' "$RUNNER_TEMP"/mixed/*-${{ matrix.programs }}.txt | grep -v "for phase\|mocktime" | cut -c1-260 | tail -n 40
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sixty-${{ matrix.test }}-${{ matrix.programs }}
+          path: ${{ runner.temp }}/mixed
+          retention-days: 14
